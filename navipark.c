@@ -1,31 +1,47 @@
 /*
  * ============================================================================
- *  NaviPark v2 - 3D Smart Parking System (C / OpenGL / freeglut)
+ *  NaviPark v3 - 3D Smart Parking System (C / OpenGL / freeglut)
  * ============================================================================
  *
  *  BUILD (MSYS2 UCRT64 / Windows):
  *    pacman -S mingw-w64-ucrt-x86_64-freeglut
- *    gcc navipark_v2.c -o navipark.exe -lfreeglut -lopengl32 -lglu32 -lwinmm -lm
+ *    gcc navipark.c -o navipark.exe -lfreeglut -lopengl32 -lglu32 -lwinmm -lm
  *
  *  BUILD (Linux, no sound):
- *    gcc navipark_v2.c -o navipark -lGL -lGLU -lglut -lm
+ *    gcc navipark.c -o navipark -lGL -lGLU -lglut -lm
+ *
+ *  WHAT'S NEW IN v3
+ *    * DRIVER'S-SEAT VIEW: press UP to create a car and you are sitting inside
+ *      it (dashboard, steering wheel that turns, A-pillars, working rear-view
+ *      mirror, windscreen navigation display).  Drag the mouse to look around.
+ *    * VEHICLE TYPES: Hatchback, Sedan, SUV, Electric Car, Accessible Car, Van.
+ *      Each has its own body, size, collision box, top speed and handling.
+ *    * DYNAMIC SLOT ALLOTMENT: the system picks the slot from the vehicle type
+ *      (EV -> charging bay, accessible -> accessible bay, others -> standard),
+ *      nearest by driving distance, with extra elbow room for big vehicles.
+ *      The slot is reserved for you while you drive.
+ *    * VOICE GUIDANCE: spoken turn-by-turn directions to the allotted slot,
+ *      parking assistance, warnings.  Captions are always shown on screen.
  *
  *  CONTROLS
+ *   Creating cars (any time):
+ *     V : next vehicle type     1-6 : pick type directly     K : colour
  *   No car being driven:
  *     LEFT / RIGHT : select a parking slot       PGUP / PGDN : jump a row
- *     UP           : create a NEW car at the entry gate and DRIVE it yourself
+ *     UP           : create a car of the chosen type at the gate -> DRIVER VIEW
  *     DOWN         : remove the car parked in the selected slot (valet exit)
- *     A            : auto-valet - a new car parks itself
+ *     A            : auto-valet - a car of the chosen type parks itself
  *   While driving your car:
  *     UP / DOWN    : accelerate / brake and reverse
  *     LEFT / RIGHT : steer
  *     SPACE        : handbrake            H : horn
- *     T            : change target slot   C : camera (overview/follow/chase)
+ *     T            : ask for a different slot of the right type
+ *     C            : camera (overview / follow / chase / DRIVER)
  *     X            : cancel / remove your car
- *     Park fully inside the lines of a FREE slot and stop - the system detects
- *     it, settles the car, plays a chime and gives you a parking score.
- *   Always: mouse drag = orbit, wheel = zoom, R reset camera, E emergency,
- *           M mute, P screenshot, ESC quit.
+ *     Park fully inside the lines of YOUR allotted (or any permitted free)
+ *     slot and stop - the system settles the car and gives a parking score.
+ *   Always: mouse drag = orbit / look around, wheel = zoom, R reset camera,
+ *           G voice on/off, E emergency, M sound mute, P screenshot, ESC quit.
  * ============================================================================
  */
 
@@ -37,6 +53,7 @@
 #endif
 #include <GL/freeglut.h>
 #include <math.h>
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -281,10 +298,30 @@ enum { SLOT_FREE = 0, SLOT_RESERVED, SLOT_OCCUPIED, SLOT_LEAVING };
 enum { T_STD = 0, T_EV, T_ACC };
 enum { CAR_ARRIVING = 0, CAR_PARKED, CAR_LEAVING, CAR_DRIVING };
 
+/* ---- vehicle catalogue -------------------------------------------------- */
+enum { VT_HATCH = 0, VT_SEDAN, VT_SUV, VT_EV, VT_ACCV, VT_VAN, VT_COUNT };
+typedef struct {
+    const char *name;   /* shown on the HUD                                    */
+    const char *say;    /* spoken name                                         */
+    float sw, sl, sh;   /* body scale: width, length, height                   */
+    float wheel;        /* wheel radius scale                                  */
+    float vmax, accel;  /* top speed (units/s) and throttle acceleration       */
+    int zone;           /* slot zone this vehicle is allotted first            */
+    int big;            /* large vehicle: prefers slots with free neighbours   */
+} VType;
+static const VType VT[VT_COUNT] = {
+    {"Hatchback",      "hatchback",      0.92f, 0.88f, 0.98f, 0.92f, 9.5f,  8.5f, T_STD, 0},
+    {"Sedan",          "sedan",          1.00f, 1.00f, 1.00f, 1.00f, 9.5f,  8.5f, T_STD, 0},
+    {"SUV",            "S U V",          1.08f, 1.06f, 1.18f, 1.15f, 9.0f,  7.5f, T_STD, 1},
+    {"Electric Car",   "electric car",   1.00f, 1.00f, 0.97f, 1.00f, 10.0f, 10.0f, T_EV, 0},
+    {"Accessible Car", "accessible car", 1.00f, 1.00f, 1.06f, 1.00f, 8.0f,  7.5f, T_ACC, 0},
+    {"Van",            "van",            1.10f, 1.16f, 1.32f, 1.15f, 8.5f,  6.5f, T_STD, 1}};
+static const char *COLOR_NAMES[8] = {"Red", "Blue", "White", "Black", "Yellow", "Silver", "Green", "Purple"};
+
 typedef struct { float x, z; } Pt;
 
 typedef struct {
-    int active, state, slot, cur, nwp, braking, reversing;
+    int active, state, slot, cur, nwp, braking, reversing, vt;
     float x, z, h, v, steer;
     float r, g, b;
     float parkTimer, scoreSnap;
@@ -307,9 +344,18 @@ static int keyL = 0, keyR = 0, keyU = 0, keyD = 0, keyBrake = 0;
 static Particle parts[MAXPART];
 static int partHead = 0;
 static Ring rings[8];
-static char msg[200] = "Welcome to NaviPark!  UP = new car (drive it)   A = auto-valet   DOWN = remove car";
+static char msg[200] = "Welcome to NaviPark!  V = choose vehicle   UP = new car (driver view)   A = auto-valet";
 static float msgTimer = 7.0f;
 static char hint[120] = "";
+
+/* v3 state: vehicle chooser, driver view, navigation */
+static int nextVT = VT_SEDAN, nextColor = -1;      /* what UP / A will create        */
+static float headYaw = 0, headPitch = 0, bbYaw = 0; /* driver head look, billboards  */
+static int hideCar = -1;                            /* car not drawn in driver view  */
+static unsigned char navFlags[MAXWP];
+static int navDir = 0, navFinal = 0, lastHint = 0, navIdx = 0;
+static float navDist = 0, navWrongT = 0, navCool = 0, speedCool = 0;
+static char navText[80] = "", navSub[120] = "";
 
 static float winW = 1280, winH = 800;
 static float camYaw = -12, camPitch = 48, camTX = -2.5f, camTZ = 3.5f, camRCur = 56;
@@ -351,12 +397,107 @@ static int slotTypeOf(int s) {
 }
 static const char *typeName(int t) { return t == T_EV ? "EV" : (t == T_ACC ? "Accessible" : "Standard"); }
 static void slotName(int s, char *out) { sprintf(out, "%c%d", 'A' + s / COLS, s % COLS + 1); }
+static void slotSay(int s, char *out) { sprintf(out, "%c %d", 'A' + s / COLS, s % COLS + 1); }
+static const char *zoneSay(int t) { return t == T_EV ? "the E V charging zone" : (t == T_ACC ? "the accessible zone" : "the standard zone"); }
+static float carHW(const Car *c) { return CAR_HW * VT[c->vt].sw; }
+static float carHL(const Car *c) { return CAR_HL * VT[c->vt].sl; }
+/* a standard slot takes anyone of the right size; EV / accessible bays are restricted */
+static int slotAllowed(int vt, int s) { int z = slotTypeOf(s); return z == T_STD || z == VT[vt].zone; }
 
 static float angDiff(float a, float b) {
     float d = fmodf(b - a, 360.0f);
     if (d > 180.0f) d -= 360.0f;
     if (d < -180.0f) d += 360.0f;
     return d;
+}
+
+/* ============================ VOICE GUIDANCE ============================== */
+/* Windows: one hidden PowerShell process owns the system speech synthesizer
+   (System.Speech) and reads phrases from a pipe - no files, no extra libs.
+   Linux / macOS: espeak-ng / espeak / spd-say / say if installed.
+   If no speech engine is found the captions still appear on screen.        */
+static int voiceOn = 1, voiceOk = 0;
+static float voiceBusy = 0, voiceShownT = 0;
+static char voicePending[160] = "", voiceShown[160] = "";
+
+#ifdef _WIN32
+static HANDLE vPipe = NULL, vProc = NULL;
+static void voiceShutdown(void) {
+    if (vPipe) { CloseHandle(vPipe); vPipe = NULL; }
+    if (vProc) { TerminateProcess(vProc, 0); CloseHandle(vProc); vProc = NULL; }
+}
+static void voiceInit(void) {
+    SECURITY_ATTRIBUTES sa;
+    HANDLE rd = NULL, wr = NULL, nul;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    char cmd[] = "powershell.exe -NoProfile -NonInteractive -Command \"Add-Type -AssemblyName System.Speech; "
+                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 1; "
+                 "while (($l = [Console]::In.ReadLine()) -ne $null) { "
+                 "if ($l.StartsWith('!')) { $s.SpeakAsyncCancelAll(); $l = $l.Substring(1) }; "
+                 "if ($l.Length -gt 0) { [void]$s.SpeakAsync($l) } }\"";
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return;
+    SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
+    nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, NULL);
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = rd; si.hStdOutput = nul; si.hStdError = nul;
+    memset(&pi, 0, sizeof(pi));
+    if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        vPipe = wr; vProc = pi.hProcess;
+        CloseHandle(pi.hThread);
+        voiceOk = 1;
+        atexit(voiceShutdown);
+    } else CloseHandle(wr);
+    CloseHandle(rd);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+}
+static void voiceOut(const char *t, int interrupt) {
+    char buf[260];
+    DWORD n, w;
+    if (!vPipe) return;
+    n = (DWORD)snprintf(buf, sizeof(buf), "%s%s\n", interrupt ? "!" : "", t);
+    if (!WriteFile(vPipe, buf, n, &w, NULL)) voiceOk = 0;
+}
+#else
+static void voiceInit(void) { voiceOk = 1; }
+static void voiceOut(const char *t, int interrupt) {
+    char clean[200], cmd[700];
+    int i, n = 0;
+    (void)interrupt;
+    for (i = 0; t[i] && n < 190; i++) clean[n++] = (isalnum((unsigned char)t[i]) || t[i] == ' ' || t[i] == '.' || t[i] == ',') ? t[i] : ' ';
+    clean[n] = 0;
+    if (!n) return;
+#ifdef __APPLE__
+    snprintf(cmd, sizeof(cmd), "say \"%s\" >/dev/null 2>&1 &", clean);
+#else
+    snprintf(cmd, sizeof(cmd), "(espeak-ng -s 150 \"%s\" || espeak -s 150 \"%s\" || spd-say \"%s\") >/dev/null 2>&1 &", clean, clean, clean);
+#endif
+    if (system(cmd)) { /* ignore: no speech engine installed */ }
+}
+#endif
+
+static void speakNow(const char *t, int urgent) {
+    strncpy(voiceShown, t, sizeof(voiceShown) - 1);
+    voiceShown[sizeof(voiceShown) - 1] = 0;
+    voiceShownT = 4.0f + 0.05f * (float)strlen(t);
+    voiceBusy = 0.4f + 0.075f * (float)strlen(t);
+    if (voiceOk) voiceOut(t, urgent);
+}
+/* urgent phrases interrupt; normal phrases wait their turn (newest wins) */
+static void voiceSay(const char *t, int urgent) {
+    if (!voiceOn) return;
+    if (urgent || voiceBusy <= 0.0f) { speakNow(t, urgent); voicePending[0] = 0; }
+    else { strncpy(voicePending, t, sizeof(voicePending) - 1); voicePending[sizeof(voicePending) - 1] = 0; }
+}
+static void voiceUpdate(float dt) {
+    voiceBusy -= dt;
+    if (voiceShownT > 0) voiceShownT -= dt;
+    if (voiceBusy <= 0.0f && voicePending[0]) { speakNow(voicePending, 0); voicePending[0] = 0; }
 }
 
 /* =========================== EFFECTS (particles) ========================== */
@@ -436,16 +577,49 @@ static float routeLength(int s) {
     return L;
 }
 
-static int nearestFreeSlot(void) {
-    int s, best = -1;
-    float bd = 1e9f;
-    for (s = 0; s < NSLOT; s++) {
-        float d;
-        if (slotState[s] != SLOT_FREE) continue;
-        d = routeLength(s);
-        if (d < bd) { bd = d; best = s; }
+/* ---- dynamic slot allotment --------------------------------------------- */
+static int busyNeighbours(int s) {
+    int c = s % COLS, n = 0;
+    if (c > 0 && slotState[s - 1] != SLOT_FREE) n++;
+    if (c < COLS - 1 && slotState[s + 1] != SLOT_FREE) n++;
+    return n;
+}
+
+/* Choose the slot for a vehicle type.
+   1. look in the vehicle's own zone (EV -> charging bays, accessible -> accessible
+      bays, everything else -> standard bays);
+   2. EV / accessible vehicles fall back to a standard bay if their zone is full;
+   3. inside a zone the cheapest wins: driving distance from the gate, plus a
+      penalty for each occupied neighbour if the vehicle is large (SUV / van).
+   *fellBack is set to 1 when the preferred zone was full.                   */
+static int allocateSlot(int vt, int *fellBack) {
+    int pass, s, best = -1;
+    if (fellBack) *fellBack = 0;
+    for (pass = 0; pass < 2; pass++) {
+        int zone = (pass == 0) ? VT[vt].zone : T_STD;
+        float bd = 1e9f;
+        if (pass == 1 && VT[vt].zone == T_STD) break;
+        for (s = 0; s < NSLOT; s++) {
+            float d;
+            if (slotState[s] != SLOT_FREE || slotTypeOf(s) != zone) continue;
+            d = routeLength(s);
+            if (VT[vt].big) d += 6.0f * (float)busyNeighbours(s);
+            if (d < bd) { bd = d; best = s; }
+        }
+        if (best >= 0) { if (fellBack) *fellBack = pass; return best; }
     }
-    return best;
+    return -1;
+}
+
+static void reserveFor(int s, int ci) { slotState[s] = SLOT_RESERVED; slotCar[s] = ci; }
+
+/* give back the slot being held for the car the player drives */
+static void releaseTarget(void) {
+    if (playerTarget >= 0 && playerIdx >= 0 && slotState[playerTarget] == SLOT_RESERVED && slotCar[playerTarget] == playerIdx) {
+        slotState[playerTarget] = SLOT_FREE;
+        slotCar[playerTarget] = -1;
+    }
+    playerTarget = -1;
 }
 
 /* ============================ COLLISION / GEOMETRY ======================== */
@@ -461,11 +635,11 @@ static void carCorners(float x, float z, float h, float hw, float hl, float out[
     }
 }
 
-static int obbOverlap(float ax, float az, float ah, float bx, float bz, float bh) {
+static int obbOverlap(float ax, float az, float ah, float ahw, float ahl, float bx, float bz, float bh, float bhw, float bhl) {
     float ca[8][2], cb[8][2], axes[4][2];
     int i, k;
-    carCorners(ax, az, ah, CAR_HW, CAR_HL, ca);
-    carCorners(bx, bz, bh, CAR_HW, CAR_HL, cb);
+    carCorners(ax, az, ah, ahw, ahl, ca);
+    carCorners(bx, bz, bh, bhw, bhl, cb);
     axes[0][0] = sinf(RAD(ah)); axes[0][1] = cosf(RAD(ah));
     axes[1][0] = cosf(RAD(ah)); axes[1][1] = -sinf(RAD(ah));
     axes[2][0] = sinf(RAD(bh)); axes[2][1] = cosf(RAD(bh));
@@ -496,7 +670,7 @@ static int inDriveable(float x, float z) {
 static int collidesAt(int self, float x, float z, float h, float *cx, float *cz) {
     float pts[8][2];
     int i;
-    carCorners(x, z, h, CAR_HW, CAR_HL, pts);
+    carCorners(x, z, h, carHW(&cars[self]), carHL(&cars[self]), pts);
     for (i = 0; i < 8; i++)
         if (!inDriveable(pts[i][0], pts[i][1])) { *cx = pts[i][0]; *cz = pts[i][1]; return 1; }
     for (i = 0; i < MAXCARS; i++) {
@@ -504,7 +678,7 @@ static int collidesAt(int self, float x, float z, float h, float *cx, float *cz)
         if (i == self || !cars[i].active) continue;
         dx = cars[i].x - x; dz = cars[i].z - z;
         if (dx * dx + dz * dz > 25.0f) continue;
-        if (obbOverlap(x, z, h, cars[i].x, cars[i].z, cars[i].h)) { *cx = (x + cars[i].x) / 2; *cz = (z + cars[i].z) / 2; return 1; }
+        if (obbOverlap(x, z, h, carHW(&cars[self]), carHL(&cars[self]), cars[i].x, cars[i].z, cars[i].h, carHW(&cars[i]), carHL(&cars[i]))) { *cx = (x + cars[i].x) / 2; *cz = (z + cars[i].z) / 2; return 1; }
     }
     return 0;
 }
@@ -518,7 +692,7 @@ static int slotUnderCar(const Car *c, int *full) {
         if (fabsf(c->x - sx) < SLOT_W / 2 && fabsf(c->z - sz) < SLOT_L / 2) {
             float pts[8][2];
             int i, ok = 1;
-            carCorners(c->x, c->z, c->h, 0.9f, 2.0f, pts);
+            carCorners(c->x, c->z, c->h, carHW(c) + 0.02f, carHL(c) + 0.02f, pts);
             for (i = 0; i < 4; i++)
                 if (fabsf(pts[i][0] - sx) > SLOT_W / 2 - 0.08f || fabsf(pts[i][1] - sz) > SLOT_L / 2 - 0.08f) ok = 0;
             *full = ok;
@@ -535,8 +709,8 @@ static int freeCarIndex(void) {
     return -1;
 }
 
-static void pickColor(Car *c) {
-    int k = rand() % 8;
+static void pickColor(Car *c, int k) {
+    if (k < 0 || k > 7) k = rand() % 8;
     c->r = CAR_COLORS[k][0]; c->g = CAR_COLORS[k][1]; c->b = CAR_COLORS[k][2];
 }
 
@@ -551,51 +725,85 @@ static int entryBlocked(void) {
     return 0;
 }
 
+/* index of the route waypoint the car should head for next (nearest route segment) */
+static int routeIndexFor(const Car *c, int target) {
+    Pt p[MAXWP];
+    int n = buildInbound(target, p), i, best = 0;
+    float bd = 1e9f, px = ENTRY_X, pz = SPAWN_Z;
+    for (i = 0; i < n; i++) {
+        float ax = px, az = pz, bx = p[i].x, bz = p[i].z;
+        float dx = bx - ax, dz = bz - az, L2 = dx * dx + dz * dz, t = 0, qx, qz, d;
+        if (L2 > 1e-6f) t = clampf(((c->x - ax) * dx + (c->z - az) * dz) / L2, 0.0f, 1.0f);
+        qx = ax + dx * t - c->x; qz = az + dz * t - c->z;
+        d = qx * qx + qz * qz;
+        if (d < bd) { bd = d; best = i; }
+        px = bx; pz = bz;
+    }
+    return best;
+}
+
+static void resetNav(void) {
+    memset(navFlags, 0, sizeof(navFlags));
+    navWrongT = 0; navCool = 0; speedCool = 4.0f; lastHint = 0;
+    navText[0] = 0; navSub[0] = 0; navFinal = 0; navDir = 0; navIdx = 0;
+}
+
 static void spawnPlayer(void) {
-    int ci, t;
-    char nm[8];
+    int ci, t, fb = 0;
+    char nm[8], sp[12], line[200];
     Car *c;
     if (playerIdx >= 0) return;
     if (emergency) { setMsg("Emergency mode active - entry gate is closed."); sfx(SFX_FAIL); return; }
     if (entryBlocked()) { setMsg("Entry gate busy - wait for the previous car to move on."); sfx(SFX_FAIL); return; }
     ci = freeCarIndex();
-    t = (slotState[selSlot] == SLOT_FREE) ? selSlot : nearestFreeSlot();
     if (ci < 0) return;
-    if (t < 0) { setMsg("PARKING FULL - no free slot available."); sfx(SFX_FAIL); return; }
+    t = allocateSlot(nextVT, &fb);
+    if (t < 0) {
+        setMsg("PARKING FULL - no suitable slot for a %s.", VT[nextVT].name);
+        sprintf(line, "Sorry, no suitable slot is free for a %s.", VT[nextVT].say);
+        voiceSay(line, 1);
+        sfx(SFX_FAIL);
+        return;
+    }
     c = &cars[ci];
     memset(c, 0, sizeof(*c));
-    c->active = 1; c->state = CAR_DRIVING; c->slot = -1;
+    c->active = 1; c->state = CAR_DRIVING; c->slot = -1; c->vt = nextVT;
     c->x = ENTRY_X; c->z = SPAWN_Z + 0.5f; c->h = 180.0f;
-    pickColor(c);
+    pickColor(c, nextColor);
     playerIdx = ci; playerTarget = t; playerRoute = 0;
-    camMode = 1;
-    slotName(t, nm);
+    reserveFor(t, ci);                       /* the allotted slot is held for you */
+    resetNav();
+    camMode = 3; headYaw = headPitch = 0;    /* sit in the driver's seat          */
+    slotName(t, nm); slotSay(t, sp);
     sfx(SFX_CHIME);
     addRing(ENTRY_X, SPAWN_Z, 0.3f, 0.8f, 1.0f);
-    setMsg("Your car is ready. Drive to slot %s (%s). UP/DOWN = gas/brake, LEFT/RIGHT = steer.", nm, typeName(slotTypeOf(t)));
+    setMsg("%s ready - allotted slot %s (%s)%s.  UP/DOWN gas/brake, LEFT/RIGHT steer, C camera.", VT[c->vt].name, nm,
+           typeName(slotTypeOf(t)), fb ? ", preferred bays full" : "");
+    sprintf(line, "Vehicle type, %s. Allotted slot, %s, in %s.%s Follow the green path.",
+            VT[c->vt].say, sp, zoneSay(slotTypeOf(t)), fb ? " Preferred bays are full, so a standard bay was assigned." : "");
+    voiceSay(line, 1);
 }
 
 static void valetPark(void) {
     char nm[8];
-    int target, ci;
+    int target, ci, fb = 0;
     Car *c;
     if (emergency) { setMsg("Emergency mode active - entry gate is closed."); sfx(SFX_FAIL); return; }
     if (entryBlocked()) { setMsg("Entry gate busy - wait for the previous car to move on."); sfx(SFX_FAIL); return; }
     ci = freeCarIndex();
     if (ci < 0) return;
-    target = (slotState[selSlot] == SLOT_FREE) ? selSlot : nearestFreeSlot();
-    if (target < 0) { setMsg("PARKING FULL - no free slot available."); sfx(SFX_FAIL); return; }
+    target = allocateSlot(nextVT, &fb);
+    if (target < 0) { setMsg("PARKING FULL - no suitable slot for a %s.", VT[nextVT].name); sfx(SFX_FAIL); return; }
     c = &cars[ci];
     memset(c, 0, sizeof(*c));
-    c->active = 1; c->state = CAR_ARRIVING; c->slot = target;
+    c->active = 1; c->state = CAR_ARRIVING; c->slot = target; c->vt = nextVT;
     c->x = ENTRY_X; c->z = SPAWN_Z; c->h = 180.0f;
-    pickColor(c);
+    pickColor(c, nextColor);
     c->nwp = buildInbound(target, c->wp);
-    slotState[target] = SLOT_RESERVED;
-    slotCar[target] = ci;
+    reserveFor(target, ci);
     slotName(target, nm);
     sfx(SFX_CHIME);
-    setMsg("Auto-valet car heading to slot %s (%s).", nm, typeName(slotTypeOf(target)));
+    setMsg("Auto-valet: %s heading to slot %s (%s)%s.", VT[c->vt].name, nm, typeName(slotTypeOf(target)), fb ? ", preferred bays full" : "");
 }
 
 static void startLeaving(int s) {
@@ -620,6 +828,7 @@ static void removeCar(void) {
 
 static void removePlayerCar(const char *why) {
     if (playerIdx < 0) return;
+    releaseTarget();
     cars[playerIdx].active = 0;
     playerIdx = -1;
     camMode = 0;
@@ -633,6 +842,8 @@ static void toggleEmergency(void) {
     if (emergency) setMsg("EMERGENCY! Entry closed - all parked cars are being evacuated.");
     else setMsg("Emergency cleared - normal operation resumed.");
     sfx(SFX_BLIP);
+    voiceSay(emergency ? "Emergency. Entry is closed. Please proceed calmly to the nearest exit."
+                       : "Emergency cleared. Normal operation resumed.", 1);
 }
 
 static int blocked(int i) {
@@ -719,12 +930,21 @@ static void finishParking(Car *c, int s) {
     c->h = (fabsf(angDiff(c->h, slotHeading(s))) < 90.0f) ? slotHeading(s) : slotHeading(s) + 180.0f;
     if (c->h > 180.0f) c->h -= 360.0f;
     c->v = 0; c->steer = 0; c->braking = 0; c->reversing = 0;
+    if (playerTarget >= 0 && playerTarget != s) releaseTarget();   /* parked somewhere else: free the allotted slot */
+    playerTarget = -1;
     c->state = CAR_PARKED; c->slot = s;
     slotState[s] = SLOT_OCCUPIED; slotCar[s] = (int)(c - cars);
     playerIdx = -1; camMode = 0;
     slotName(s, nm);
     rate = score >= 90 ? "PERFECT" : (score >= 75 ? "GREAT" : (score >= 60 ? "GOOD" : "PARKED"));
     setMsg("%s parking in slot %s (%s)!  Score: %d / 100", rate, nm, typeName(slotTypeOf(s)), (int)score);
+    {
+        char sp[12], line[200];
+        slotSay(s, sp);
+        sprintf(line, "Parked in slot %s. Parking score, %d out of 100.%s", sp, (int)score,
+                (slotTypeOf(s) == T_EV && c->vt == VT_EV) ? " Charging has started." : "");
+        voiceSay(line, 1);
+    }
     sfx(SFX_PARK);
     addRing(c->x, c->z, 0.2f, 1.0f, 0.4f);
     addRing(c->x, c->z, 1.0f, 0.9f, 0.3f);
@@ -732,16 +952,96 @@ static void finishParking(Car *c, int s) {
     burst(c->x, c->z, 40, 1.0f, 0.9f, 0.3f, 5.5f);
 }
 
+/* ---------------------- turn-by-turn navigation + voice ------------------- */
+/* Looks at the route to the allotted slot, works out the next manoeuvre and
+   speaks it when the car comes within range.  Also feeds the on-screen display. */
+static void navUpdate(Car *c, float dt) {
+    Pt p[MAXWP];
+    int n, i;
+    float dx, dz, d, want;
+    char sp[12], line[200];
+    const char *side;
+    navCool -= dt; speedCool -= dt;
+    if (playerTarget < 0) return;
+    n = buildInbound(playerTarget, p);
+    /* the instruction only advances once the car has driven past the corner */
+    while (navIdx < n - 1) {
+        float qx = (navIdx == 0) ? ENTRY_X : p[navIdx - 1].x, qz = (navIdx == 0) ? SPAWN_Z : p[navIdx - 1].z;
+        float ix = p[navIdx].x - qx, iz = p[navIdx].z - qz, il = sqrtf(ix * ix + iz * iz);
+        if (il > 1e-3f && ((c->x - p[navIdx].x) * ix + (c->z - p[navIdx].z) * iz) / il > -1.5f) navIdx++; else break;
+    }
+    i = navIdx;
+    dx = p[i].x - c->x; dz = p[i].z - c->z;
+    d = sqrtf(dx * dx + dz * dz);
+    navDist = d;
+    slotSay(playerTarget, sp);
+
+    /* wrong-way detection */
+    want = DEG(atan2f(dx, dz));
+    if (c->v > 1.5f && fabsf(angDiff(c->h, want)) > 115.0f) navWrongT += dt; else navWrongT = fmaxf(0.0f, navWrongT - dt);
+    if (navWrongT > 1.6f && navCool <= 0.0f) {
+        voiceSay("You are heading the wrong way. Please turn around and follow the green path.", 1);
+        navWrongT = 0; navCool = 8.0f;
+    }
+    if (c->v > VT[c->vt].vmax * 0.82f && speedCool <= 0.0f) {
+        voiceSay("Please reduce your speed.", 0);
+        speedCool = 14.0f;
+    }
+
+    if (i == n - 1) {                       /* last leg: into the slot itself */
+        navFinal = 1; navDir = 0;
+        sprintf(navText, "PARK IN SLOT %c%d", 'A' + playerTarget / COLS, playerTarget % COLS + 1);
+        sprintf(navSub, "Stay inside the lines, then stop");
+        if (!(navFlags[i] & 1) && d < 9.0f) {
+            navFlags[i] |= 1;
+            sprintf(line, "Your slot, %s, is just ahead. Slow down and park between the lines.", sp);
+            voiceSay(line, 0);
+        }
+        return;
+    }
+    navFinal = 0;
+    {   /* turn at waypoint i: compare incoming and outgoing direction */
+        float px = (i == 0) ? ENTRY_X : p[i - 1].x, pz = (i == 0) ? SPAWN_Z : p[i - 1].z;
+        float ix = p[i].x - px, iz = p[i].z - pz, ox = p[i + 1].x - p[i].x, oz = p[i + 1].z - p[i].z;
+        float ang = DEG(atan2f(iz * ox - ix * oz, ix * ox + iz * oz));   /* + = left, - = right */
+        int last = (i == n - 2), meters = ((int)(d / 5.0f + 0.5f)) * 5;
+        if (meters < 5) meters = 5;
+        navDir = (ang > 25.0f) ? 1 : (ang < -25.0f ? -1 : 0);
+        side = navDir > 0 ? "left" : (navDir < 0 ? "right" : "straight");
+        if (navDir == 0) sprintf(navText, "CONTINUE STRAIGHT");
+        else sprintf(navText, last ? "TURN %s INTO SLOT" : "TURN %s", navDir > 0 ? "LEFT" : "RIGHT");
+        sprintf(navSub, "Slot %c%d  |  %s", 'A' + playerTarget / COLS, playerTarget % COLS + 1,
+                last ? "your bay is on the " : "follow the green path");
+        if (last) { strcat(navSub, navDir > 0 ? "left" : "right"); }
+        if (navDir != 0) {
+            if (!(navFlags[i] & 1) && d < 26.0f) {
+                navFlags[i] |= 1;
+                if (last) {
+                    int bays = (int)(d / SLOT_PITCH + 0.5f);
+                    if (bays <= 1) sprintf(line, "Slot %s is the next bay on your %s. Turn %s into the slot.", sp, side, side);
+                    else sprintf(line, "Slot %s is %d bays ahead on your %s. Turn %s into the slot.", sp, bays, side, side);
+                } else sprintf(line, "In %d meters, turn %s.", meters, side);
+                voiceSay(line, 0);
+            }
+            if (!(navFlags[i] & 2) && d < 7.0f) {
+                navFlags[i] |= 2;
+                sprintf(line, "Turn %s now.", side);
+                voiceSay(line, 1);
+            }
+        }
+    }
+}
+
 static void updatePlayer(float dt) {
     Car *c;
     float a = 0, tgt, rate, nh, nx, nz, cx, cz;
-    int s, full, i;
+    int s, full, i, code;
     char nm[8];
     if (playerIdx < 0) return;
     c = &cars[playerIdx];
     c->braking = 0;
 
-    if (keyU && !keyD) { if (c->v < -0.2f) { a = 16.0f; c->braking = 1; } else a = 8.5f; }
+    if (keyU && !keyD) { if (c->v < -0.2f) { a = 16.0f; c->braking = 1; } else a = VT[c->vt].accel; }
     else if (keyD && !keyU) { if (c->v > 0.2f) { a = -18.0f; c->braking = 1; } else a = -6.0f; }
     else {
         if (c->v > 0) { c->v -= 3.0f * dt; if (c->v < 0) c->v = 0; }
@@ -752,7 +1052,7 @@ static void updatePlayer(float dt) {
         if (c->v > 0) { c->v -= dv; if (c->v < 0) c->v = 0; } else { c->v += dv; if (c->v > 0) c->v = 0; }
         c->braking = 1;
     }
-    c->v = clampf(c->v + a * dt, -3.6f, 9.5f);
+    c->v = clampf(c->v + a * dt, -3.6f, VT[c->vt].vmax);
     c->reversing = (c->v < -0.15f);
 
     tgt = ((keyL ? 1.0f : 0.0f) - (keyR ? 1.0f : 0.0f)) * 34.0f / (1.0f + fabsf(c->v) * 0.09f);
@@ -761,7 +1061,7 @@ static void updatePlayer(float dt) {
     else if (c->steer > tgt) { c->steer -= rate * dt; if (c->steer < tgt) c->steer = tgt; }
 
     if (c->state == CAR_DRIVING) {
-        nh = c->h + DEG(c->v / 2.6f * tanf(RAD(c->steer))) * dt;
+        nh = c->h + DEG(c->v / (2.6f * VT[c->vt].sl) * tanf(RAD(c->steer))) * dt;
         nx = c->x + sinf(RAD((c->h + nh) / 2)) * c->v * dt;
         nz = c->z + cosf(RAD((c->h + nh) / 2)) * c->v * dt;
         if (!collidesAt(playerIdx, c->x, c->z, c->h, &cx, &cz) && collidesAt(playerIdx, nx, nz, nh, &cx, &cz)) {
@@ -770,6 +1070,7 @@ static void updatePlayer(float dt) {
                 burst(cx, cz, 30, 1.0f, 0.7f, 0.2f, 4.0f);
                 crashCool = 0.5f; flashAlpha = 0.35f;
                 setMsg("CRASH! Watch the walls and other cars.");
+                voiceSay("Careful. Collision.", 0);
             }
             c->v = (fabsf(c->v) > 1.5f) ? -c->v * 0.2f : 0.0f;
         } else {
@@ -777,12 +1078,12 @@ static void updatePlayer(float dt) {
             if (c->h > 180.0f) c->h -= 360.0f;
             if (c->h < -180.0f) c->h += 360.0f;
         }
-        /* exhaust and tyre smoke */
+        /* exhaust and tyre smoke (electric cars have no exhaust) */
         smokeT -= dt;
         if (smokeT <= 0) {
             smokeT = 0.07f;
-            if (keyU || fabsf(c->v) > 0.5f)
-                emitP(1, c->x - sinf(RAD(c->h)) * 2.1f, 0.35f, c->z - cosf(RAD(c->h)) * 2.1f, rnd(-0.2f, 0.2f), rnd(0.4f, 0.9f), rnd(-0.2f, 0.2f), 0.9f, 0.25f, 0.55f, 0.55f, 0.6f);
+            if ((keyU || fabsf(c->v) > 0.5f) && c->vt != VT_EV)
+                emitP(1, c->x - sinf(RAD(c->h)) * 2.1f * VT[c->vt].sl, 0.35f, c->z - cosf(RAD(c->h)) * 2.1f * VT[c->vt].sl, rnd(-0.2f, 0.2f), rnd(0.4f, 0.9f), rnd(-0.2f, 0.2f), 0.9f, 0.25f, 0.55f, 0.55f, 0.6f);
             if (c->braking && fabsf(c->v) > 4.0f)
                 for (i = 0; i < 3; i++)
                     emitP(1, c->x + rnd(-0.9f, 0.9f), 0.2f, c->z + rnd(-1.5f, 1.5f), rnd(-0.3f, 0.3f), 0.5f, rnd(-0.3f, 0.3f), 0.8f, 0.4f, 0.75f, 0.75f, 0.78f);
@@ -798,17 +1099,23 @@ static void updatePlayer(float dt) {
                 if (dx * dx + dz * dz < 4.5f * 4.5f) playerRoute++; else break;
             }
         }
-        if (playerTarget >= 0 && slotState[playerTarget] != SLOT_FREE) { playerTarget = nearestFreeSlot(); playerRoute = 0; }
+        navUpdate(c, dt);
 
         /* parking detection */
         s = slotUnderCar(c, &full);
         playerSlotUnder = s;
         playerAligned = 0;
         hint[0] = 0;
+        code = 0;
         if (s >= 0) {
+            int mine = (slotState[s] == SLOT_RESERVED && slotCar[s] == playerIdx);
             slotName(s, nm);
-            if (slotState[s] != SLOT_FREE) sprintf(hint, "Slot %s is not free", nm);
-            else if (!full) sprintf(hint, "Over slot %s - move fully inside the lines", nm);
+            if (slotState[s] != SLOT_FREE && !mine) { sprintf(hint, "Slot %s is not free", nm); c->parkTimer = 0; }
+            else if (!slotAllowed(c->vt, s)) {
+                sprintf(hint, "Slot %s is reserved for %s", nm, slotTypeOf(s) == T_EV ? "electric vehicles" : "accessible permit holders");
+                c->parkTimer = 0; code = 2;
+            }
+            else if (!full) { sprintf(hint, "Over slot %s - move fully inside the lines", nm); c->parkTimer = 0; code = (s == playerTarget) ? 3 : 0; }
             else {
                 playerAligned = 1;
                 if (fabsf(c->v) < 0.35f) {
@@ -823,28 +1130,39 @@ static void updatePlayer(float dt) {
                         c->h += angDiff(c->h, want) * k;
                     }
                     sprintf(hint, "Aligned in slot %s - hold still...", nm);
-                    if (c->parkTimer > 0.9f) finishParking(c, s);
-                } else { c->parkTimer = 0; sprintf(hint, "Aligned in slot %s - stop the car", nm); }
+                    code = 5;
+                    if (c->parkTimer > 0.9f) { finishParking(c, s); code = lastHint; }
+                } else { c->parkTimer = 0; sprintf(hint, "Aligned in slot %s - stop the car", nm); code = 4; }
             }
         } else c->parkTimer = 0;
+        if (code != lastHint) {
+            lastHint = code;
+            if (code == 2) voiceSay(slotTypeOf(s) == T_EV ? "This bay is reserved for electric vehicles." : "This bay is reserved for accessible permit holders.", 1);
+            else if (code == 3) voiceSay("Almost there. Move fully inside the lines.", 0);
+            else if (code == 4) voiceSay("Good. Now stop the car.", 0);
+            else if (code == 5) voiceSay("Hold still.", 0);
+        }
 
         /* left the facility? */
-        if (c->state == CAR_DRIVING && c->z > 30.0f) {
+        if (playerIdx >= 0 && c->state == CAR_DRIVING && c->z > 30.0f) {
             removePlayerCar("You left the parking facility - car removed.");
         }
     }
 }
 
 static void prefillCars(void) {
+    static const int mix[5] = {VT_HATCH, VT_SEDAN, VT_SEDAN, VT_SUV, VT_VAN};
     int k;
     for (k = 0; k < PREFILL; k++) {
-        int s, ci;
+        int s, ci, z;
         do { s = rand() % NSLOT; } while (slotState[s] != SLOT_FREE);
         ci = freeCarIndex();
         memset(&cars[ci], 0, sizeof(Car));
+        z = slotTypeOf(s);
         cars[ci].active = 1; cars[ci].state = CAR_PARKED; cars[ci].slot = s;
+        cars[ci].vt = (z == T_EV) ? VT_EV : (z == T_ACC ? VT_ACCV : mix[rand() % 5]);
         cars[ci].x = slotX(s); cars[ci].z = slotZ(s); cars[ci].h = slotHeading(s);
-        pickColor(&cars[ci]);
+        pickColor(&cars[ci], -1);
         slotState[s] = SLOT_OCCUPIED; slotCar[s] = ci;
     }
 }
@@ -853,8 +1171,9 @@ static void updateCamera(float dt) {
     float tx = -2.5f, tz = 3.5f, R, k = 1.0f - expf(-6.0f * dt);
     Car *p = (playerIdx >= 0) ? &cars[playerIdx] : NULL;
     if (!p) camMode = 0;
-    R = camRMode[camMode];
+    R = camRMode[camMode < 3 ? camMode : 2];
     if (p && camMode > 0) { tx = p->x; tz = p->z; }
+    if (!dragging) { float r = expf(-3.5f * dt); headYaw *= r; headPitch *= r; }   /* head re-centres */
     camTX += (tx - camTX) * k; camTZ += (tz - camTZ) * k; camRCur += (R - camRCur) * k;
     if (p && camMode == 2) {
         camYaw += angDiff(camYaw, p->h + 180.0f) * k;
@@ -868,6 +1187,7 @@ static void simStep(float dt) {
     int i, g, anyMoving = 0, anyRev = 0;
     float engLevel = 0, engSpeed = 0;
     animTime += dt;
+    voiceUpdate(dt);
     if (msgTimer > 0) msgTimer -= dt;
     if (crashCool > 0) crashCool -= dt;
     if (flashAlpha > 0) { flashAlpha -= dt * 0.6f; if (flashAlpha < 0) flashAlpha = 0; }
@@ -903,8 +1223,8 @@ static void simStep(float dt) {
     updateCamera(dt);
 
     if (playerIdx >= 0) {
-        engLevel = 0.45f + 0.45f * (keyU ? 1.0f : 0.0f);
-        engSpeed = fabsf(cars[playerIdx].v) / 9.5f;
+        engLevel = (cars[playerIdx].vt == VT_EV ? 0.20f : 0.45f) + 0.45f * (keyU ? 1.0f : 0.0f);
+        engSpeed = fabsf(cars[playerIdx].v) / VT[cars[playerIdx].vt].vmax;
         anyRev = anyRev || cars[playerIdx].reversing;
     } else if (anyMoving) { engLevel = 0.35f; engSpeed = 0.35f; }
     audioSet(engLevel, engSpeed, anyRev, emergency);
@@ -965,7 +1285,7 @@ static void quadN(const float *a, const float *b, const float *c, const float *d
 
 /* soft additive glow that always faces the camera */
 static void glowSprite(float x, float y, float z, float size, float r, float g, float b, float a) {
-    float yaw = RAD(camYaw), rx = cosf(yaw), rz = -sinf(yaw);
+    float yaw = RAD(bbYaw), rx = cosf(yaw), rz = -sinf(yaw);
     int i;
     glDisable(GL_LIGHTING);
     glEnable(GL_BLEND);
@@ -1281,20 +1601,36 @@ static void drawSlotStatus(void) {
     glEnable(GL_LIGHTING);
 }
 
+/* cabin shape per vehicle: base rear z, base front z, roof rear z, roof front z, roof y, roof half-width */
+static const float CABIN[VT_COUNT][6] = {
+    {-1.15f, 0.85f, -1.05f, 0.35f, 1.38f, 0.70f},   /* hatchback: long roof, short tail   */
+    {-1.15f, 0.85f, -0.85f, 0.25f, 1.38f, 0.68f},   /* sedan                              */
+    {-1.45f, 0.75f, -1.35f, 0.45f, 1.42f, 0.74f},   /* SUV: boxy, upright glass           */
+    {-1.20f, 0.95f, -0.80f, 0.45f, 1.36f, 0.66f},   /* EV: long sloping glasshouse        */
+    {-1.35f, 0.80f, -1.25f, 0.50f, 1.45f, 0.72f},   /* accessible: tall roof              */
+    {-1.75f, 1.00f, -1.70f, 0.85f, 1.50f, 0.80f}};  /* van: cab-forward box               */
+
 static void drawCar(const Car *c) {
+    const VType *vt = &VT[c->vt];
+    const float *cb = CABIN[c->vt];
+    float B0[3] = {-0.82f, 0.85f, cb[0]}, B1[3] = {0.82f, 0.85f, cb[0]}, B2[3] = {0.82f, 0.85f, cb[1]}, B3[3] = {-0.82f, 0.85f, cb[1]};
+    float T0[3] = {-cb[5], cb[4], cb[2]}, T1[3] = {cb[5], cb[4], cb[2]}, T2[3] = {cb[5], cb[4], cb[3]}, T3[3] = {-cb[5], cb[4], cb[3]};
+    float hoodF = cb[1] - 0.45f, deckE = cb[0] + 0.1f, wr = 0.36f * vt->wheel, roofZ = (cb[2] + cb[3]) / 2;
     int sx, sz;
-    float B0[3] = {-0.82f, 0.85f, -1.15f}, B1[3] = {0.82f, 0.85f, -1.15f}, B2[3] = {0.82f, 0.85f, 0.85f}, B3[3] = {-0.82f, 0.85f, 0.85f};
-    float T0[3] = {-0.68f, 1.38f, -0.85f}, T1[3] = {0.68f, 1.38f, -0.85f}, T2[3] = {0.68f, 1.38f, 0.25f}, T3[3] = {-0.68f, 1.38f, 0.25f};
     int moving = (c->state != CAR_PARKED);
     glPushMatrix();
     glTranslatef(c->x, 0.0f, c->z);
     glRotatef(c->h, 0, 1, 0);
+
+    /* bodywork, scaled to the vehicle type */
+    glPushMatrix();
+    glScalef(vt->sw, vt->sh, vt->sl);
     setSpec(0.55f);
     glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 70.0f);
     col(c->r, c->g, c->b);
     box(0, 0.52f, 0, 1.84f, 0.5f, 4.1f);
-    box(0, 0.82f, 1.15f, 1.72f, 0.12f, 1.5f);
-    box(0, 0.82f, -1.5f, 1.72f, 0.12f, 0.9f);
+    box(0, 0.82f, (hoodF + 1.9f) / 2, 1.72f, 0.12f, 1.9f - hoodF);
+    box(0, 0.82f, (-1.95f + deckE) / 2, 1.72f, 0.12f, deckE + 1.95f);
     col(0.06f, 0.10f, 0.16f);
     quadN(B3, B2, T2, T3, 0, 1.1f, -0.3f);
     quadN(B0, B1, T1, T0, 0, 1.1f, -0.3f);
@@ -1302,33 +1638,25 @@ static void drawCar(const Car *c) {
     quadN(B1, B2, T2, T1, 0, 1.1f, -0.3f);
     col(c->r * 0.9f, c->g * 0.9f, c->b * 0.9f);
     quadN(T0, T1, T2, T3, 0, 1.1f, -0.3f);
+    if (c->vt == VT_SUV || c->vt == VT_VAN) {            /* roof rails */
+        col(0.08f, 0.08f, 0.09f);
+        box(-cb[5] * 0.85f, cb[4] + 0.04f, roofZ, 0.05f, 0.05f, cb[3] - cb[2]);
+        box(cb[5] * 0.85f, cb[4] + 0.04f, roofZ, 0.05f, 0.05f, cb[3] - cb[2]);
+    }
+    if (c->vt == VT_ACCV) {                              /* blue accessibility roof badge */
+        col(0.10f, 0.30f, 0.95f);
+        box(0, cb[4] + 0.02f, roofZ, 0.55f, 0.03f, 0.50f);
+        col(1, 1, 1);
+        box(0, cb[4] + 0.04f, roofZ, 0.20f, 0.01f, 0.20f);
+    }
     glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 20.0f);
     setSpec(0.0f);
     col(0.05f, 0.05f, 0.06f);
     box(0, 0.38f, 2.05f, 1.84f, 0.24f, 0.14f);
     box(0, 0.38f, -2.05f, 1.84f, 0.24f, 0.14f);
     col(c->r, c->g, c->b);
-    box(-1.0f, 1.0f, 0.55f, 0.12f, 0.1f, 0.2f);
-    box(1.0f, 1.0f, 0.55f, 0.12f, 0.1f, 0.2f);
-    for (sx = -1; sx <= 1; sx += 2)
-        for (sz = -1; sz <= 1; sz += 2) {
-            glPushMatrix();
-            glTranslatef(sx * 0.92f, 0.36f, sz * 1.3f);
-            if (sz > 0) glRotatef(c->steer, 0, 1, 0);
-            glRotatef(90, 0, 1, 0);
-            glTranslatef(0, 0, -0.12f);
-            col(0.04f, 0.04f, 0.045f);
-            gluCylinder(quad, 0.36, 0.36, 0.24, 14, 1);
-            gluDisk(quad, 0, 0.36, 14, 1);
-            glTranslatef(0, 0, 0.24f);
-            gluDisk(quad, 0, 0.36, 14, 1);
-            col(0.62f, 0.62f, 0.68f);
-            glTranslatef(0, 0, 0.004f);
-            gluDisk(quad, 0, 0.2, 12, 1);
-            glTranslatef(0, 0, -0.248f);
-            gluDisk(quad, 0, 0.2, 12, 1);
-            glPopMatrix();
-        }
+    box(-1.0f, 1.0f, cb[1] - 0.3f, 0.12f, 0.1f, 0.2f);   /* wing mirrors */
+    box(1.0f, 1.0f, cb[1] - 0.3f, 0.12f, 0.1f, 0.2f);
     glDisable(GL_LIGHTING);
     col(1.0f, 0.95f, 0.75f);
     box(-0.6f, 0.66f, 2.08f, 0.4f, 0.16f, 0.05f);
@@ -1336,7 +1664,37 @@ static void drawCar(const Car *c) {
     if (c->braking) col(1.0f, 0.12f, 0.08f); else if (moving) col(0.75f, 0.06f, 0.05f); else col(0.35f, 0.03f, 0.03f);
     box(-0.6f, 0.66f, -2.08f, 0.4f, 0.16f, 0.05f);
     box(0.6f, 0.66f, -2.08f, 0.4f, 0.16f, 0.05f);
+    if (c->vt == VT_EV) {                                /* cyan light signature + charge port */
+        col(0.20f, 0.95f, 1.0f);
+        box(0, 0.66f, 2.09f, 0.8f, 0.05f, 0.04f);
+        box(-0.94f, 0.60f, 0, 0.03f, 0.05f, 3.6f);
+        box(0.94f, 0.60f, 0, 0.03f, 0.05f, 3.6f);
+        col(0.20f, 1.0f, 0.40f);
+        box(0.93f, 0.80f, -1.45f, 0.05f, 0.12f, 0.12f);
+    }
     glEnable(GL_LIGHTING);
+    glPopMatrix();
+
+    /* wheels (not scaled with the body) */
+    for (sx = -1; sx <= 1; sx += 2)
+        for (sz = -1; sz <= 1; sz += 2) {
+            glPushMatrix();
+            glTranslatef(sx * 0.92f * vt->sw, wr, sz * 1.3f * vt->sl);
+            if (sz > 0) glRotatef(c->steer, 0, 1, 0);
+            glRotatef(90, 0, 1, 0);
+            glTranslatef(0, 0, -0.12f);
+            col(0.04f, 0.04f, 0.045f);
+            gluCylinder(quad, wr, wr, 0.24, 14, 1);
+            gluDisk(quad, 0, wr, 14, 1);
+            glTranslatef(0, 0, 0.24f);
+            gluDisk(quad, 0, wr, 14, 1);
+            col(0.62f, 0.62f, 0.68f);
+            glTranslatef(0, 0, 0.004f);
+            gluDisk(quad, 0, wr * 0.56f, 12, 1);
+            glTranslatef(0, 0, -0.248f);
+            gluDisk(quad, 0, wr * 0.56f, 12, 1);
+            glPopMatrix();
+        }
     glPopMatrix();
 }
 
@@ -1347,13 +1705,15 @@ static void drawShadows(void) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
     for (i = 0; i < MAXCARS; i++) {
-        if (!cars[i].active) continue;
+        float hw, hl;
+        if (!cars[i].active || i == hideCar) continue;
+        hw = 1.05f * VT[cars[i].vt].sw; hl = 2.2f * VT[cars[i].vt].sl;
         glPushMatrix();
         glTranslatef(cars[i].x, 0.07f, cars[i].z);
         glRotatef(cars[i].h, 0, 1, 0);
         glColor4f(0, 0, 0, 0.5f);
         glBegin(GL_QUADS);
-        glVertex3f(-1.05f, 0, -2.2f); glVertex3f(-1.05f, 0, 2.2f); glVertex3f(1.05f, 0, 2.2f); glVertex3f(1.05f, 0, -2.2f);
+        glVertex3f(-hw, 0, -hl); glVertex3f(-hw, 0, hl); glVertex3f(hw, 0, hl); glVertex3f(hw, 0, -hl);
         glEnd();
         glPopMatrix();
     }
@@ -1374,7 +1734,7 @@ static void drawGuidance(void) {
         path[np].x = cars[playerIdx].x; path[np].z = cars[playerIdx].z; np++;
         for (i = playerRoute; i < n; i++) path[np++] = w[i];
     } else {
-        tgt = (slotState[selSlot] == SLOT_FREE) ? selSlot : nearestFreeSlot();
+        tgt = allocateSlot(nextVT, NULL);
         if (tgt < 0) return;
         n = buildInbound(tgt, w);
         path[np].x = ENTRY_X; path[np].z = 20.0f; np++;
@@ -1441,7 +1801,7 @@ static void drawSelector(void) {
 
 static void drawEffects(void) {
     int i;
-    float yaw = RAD(camYaw), rx = cosf(yaw), rz = -sinf(yaw);
+    float yaw = RAD(bbYaw), rx = cosf(yaw), rz = -sinf(yaw);
     /* lamp glows */
     for (i = 0; i < 11; i++) {
         glowSprite(LAMP[i][2], 5.5f, LAMP[i][3], 2.2f, 1.0f, 0.85f, 0.5f, 0.55f);
@@ -1458,19 +1818,21 @@ static void drawEffects(void) {
         const Car *c = &cars[i];
         float fx, fz, lx, lz;
         int lit;
+        float sl_;
         if (!c->active) continue;
+        sl_ = VT[c->vt].sl;
         lit = (c->state != CAR_PARKED) && !(c->state == CAR_LEAVING && c->cur == 0);
         fx = sinf(RAD(c->h)); fz = cosf(RAD(c->h));
         lx = cosf(RAD(c->h)); lz = -sinf(RAD(c->h));
-        if (c->state != CAR_PARKED) {
+        if (c->state != CAR_PARKED && i != hideCar) {
             float k = c->braking ? 0.75f : 0.30f;
-            glowSprite(c->x - fx * 2.15f + lx * 0.6f, 0.66f, c->z - fz * 2.15f + lz * 0.6f, 0.9f, 1.0f, 0.1f, 0.05f, k);
-            glowSprite(c->x - fx * 2.15f - lx * 0.6f, 0.66f, c->z - fz * 2.15f - lz * 0.6f, 0.9f, 1.0f, 0.1f, 0.05f, k);
+            glowSprite(c->x - fx * 2.15f * sl_ + lx * 0.6f, 0.66f, c->z - fz * 2.15f * sl_ + lz * 0.6f, 0.9f, 1.0f, 0.1f, 0.05f, k);
+            glowSprite(c->x - fx * 2.15f * sl_ - lx * 0.6f, 0.66f, c->z - fz * 2.15f * sl_ - lz * 0.6f, 0.9f, 1.0f, 0.1f, 0.05f, k);
             if (c->reversing) glowSprite(c->x - fx * 2.2f, 0.7f, c->z - fz * 2.2f, 1.0f, 1.0f, 1.0f, 1.0f, 0.55f);
         }
         if (lit) {
-            glowSprite(c->x + fx * 2.15f + lx * 0.6f, 0.66f, c->z + fz * 2.15f + lz * 0.6f, 1.1f, 1.0f, 0.95f, 0.7f, 0.55f);
-            glowSprite(c->x + fx * 2.15f - lx * 0.6f, 0.66f, c->z + fz * 2.15f - lz * 0.6f, 1.1f, 1.0f, 0.95f, 0.7f, 0.55f);
+            if (i != hideCar) glowSprite(c->x + fx * 2.15f * sl_ + lx * 0.6f, 0.66f, c->z + fz * 2.15f * sl_ + lz * 0.6f, 1.1f, 1.0f, 0.95f, 0.7f, 0.55f);
+            if (i != hideCar) glowSprite(c->x + fx * 2.15f * sl_ - lx * 0.6f, 0.66f, c->z + fz * 2.15f * sl_ - lz * 0.6f, 1.1f, 1.0f, 0.95f, 0.7f, 0.55f);
             glDisable(GL_LIGHTING);
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE);
@@ -1575,9 +1937,200 @@ static void legendRow(float x, float y, float r, float g, float b, const char *t
     hudText(x + 44, y, GLUT_BITMAP_HELVETICA_18, t);
 }
 
+/* ========================== DRIVER'S SEAT OVERLAY ========================= */
+static void P2(float x, float y) { glVertex2f(x, winH - y); }              /* y is measured from the top */
+static void quadTop(float x0, float y0, float x1, float y1) {
+    glBegin(GL_QUADS); P2(x0, y0); P2(x1, y0); P2(x1, y1); P2(x0, y1); glEnd();
+}
+static void hudBar(float x1, float y1, float x2, float y2, float w) {
+    float dx = x2 - x1, dy = y2 - y1, L = sqrtf(dx * dx + dy * dy), nx, ny;
+    if (L < 1e-3f) return;
+    nx = -dy / L * w * 0.5f; ny = dx / L * w * 0.5f;
+    glBegin(GL_QUADS); P2(x1 + nx, y1 + ny); P2(x2 + nx, y2 + ny); P2(x2 - nx, y2 - ny); P2(x1 - nx, y1 - ny); glEnd();
+}
+static void discFan(float cx, float cy, float r) {
+    int k;
+    glBegin(GL_TRIANGLE_FAN);
+    P2(cx, cy);
+    for (k = 0; k <= 28; k++) P2(cx + cosf(k * 2 * PI / 28) * r, cy - sinf(k * 2 * PI / 28) * r);
+    glEnd();
+}
+/* dir: +1 turn left, -1 turn right, 0 straight on */
+static void turnArrow(float cx, float cy, float s, int dir) {
+    float w = s * 0.24f;
+    if (dir == 0) {
+        hudBar(cx, cy + s, cx, cy - s * 0.2f, w);
+        glBegin(GL_TRIANGLES); P2(cx - s * 0.6f, cy - s * 0.2f); P2(cx + s * 0.6f, cy - s * 0.2f); P2(cx, cy - s * 1.15f); glEnd();
+    } else {
+        float sg = (float)(-dir), sxx = cx - sg * s * 0.4f, ty = cy - s * 0.3f, ex = sxx + sg * s * 0.85f;
+        hudBar(sxx, cy + s, sxx, ty, w);
+        hudBar(sxx - sg * w * 0.5f, ty, ex, ty, w);
+        glBegin(GL_TRIANGLES); P2(ex + sg * s * 0.55f, ty); P2(ex, ty - s * 0.55f); P2(ex, ty + s * 0.55f); glEnd();
+    }
+}
+static void steeringWheel(float cx, float cy, float R, float angDeg) {
+    int k, N = 56;
+    float r = R * 0.84f, a, ca, sa;
+    glColor4f(0.055f, 0.055f, 0.065f, 1.0f);
+    glBegin(GL_QUAD_STRIP);
+    for (k = 0; k <= N; k++) {
+        a = k * 2.0f * PI / N;
+        P2(cx + cosf(a) * R, cy - sinf(a) * R);
+        P2(cx + cosf(a) * r, cy - sinf(a) * r);
+    }
+    glEnd();
+    glColor4f(0.34f, 0.36f, 0.42f, 1.0f);
+    glLineWidth(2.0f);
+    glBegin(GL_LINE_LOOP);
+    for (k = 0; k < N; k++) P2(cx + cosf(k * 2.0f * PI / N) * R, cy - sinf(k * 2.0f * PI / N) * R);
+    glEnd();
+    glColor4f(0.08f, 0.08f, 0.095f, 1.0f);
+    for (k = 0; k < 3; k++) {
+        static const float off[3] = {0.0f, 180.0f, 270.0f};
+        a = RAD(angDeg + off[k]);
+        hudBar(cx, cy, cx + cosf(a) * (r + 2), cy - sinf(a) * (r + 2), R * 0.15f);
+    }
+    glColor4f(0.10f, 0.10f, 0.12f, 1.0f); discFan(cx, cy, R * 0.28f);
+    glColor4f(0.55f, 0.60f, 0.70f, 1.0f); discFan(cx, cy, R * 0.11f);
+    a = RAD(angDeg + 90.0f); ca = cosf(a); sa = sinf(a);              /* 12 o'clock marker */
+    glColor4f(1.0f, 0.78f, 0.1f, 1.0f);
+    hudBar(cx + ca * r * 0.92f, cy - sa * r * 0.92f, cx + ca * R, cy - sa * R, R * 0.045f);
+}
+static void mirrorRect(float *x, float *ytop, float *w, float *h) {
+    *w = clampf(winW * 0.28f, 240.0f, 420.0f);
+    *h = *w * 0.26f;
+    *x = (winW - *w) * 0.5f;
+    *ytop = 12.0f;
+}
+static float cockpitNavBottom(void) {
+    float mx, mt, mw, mh;
+    mirrorRect(&mx, &mt, &mw, &mh);
+    return mt + mh + 14.0f + 84.0f;
+}
+
+static void drawCockpit(void) {
+    const Car *c = &cars[playerIdx];
+    static const float HOOD[VT_COUNT] = {0.735f, 0.715f, 0.705f, 0.74f, 0.72f, 0.775f};
+    float W = winW, H = winH, cx = W * 0.5f, mx, mt, mw, mh, hood = HOOD[c->vt], w, ny, nw = 390.0f, ctop = 0.822f * H;
+    char buf[160], nm[8];
+    int kmh = (int)(fabsf(c->v) * 8.0f);
+
+    /* bonnet in the car's own colour */
+    glColor4f(c->r * 0.55f + 0.04f, c->g * 0.55f + 0.04f, c->b * 0.55f + 0.04f, 1.0f);
+    glBegin(GL_QUADS); P2(0.15f * W, 0.86f * H); P2(0.85f * W, 0.86f * H); P2(0.665f * W, hood * H); P2(0.335f * W, hood * H); glEnd();
+    glColor4f(fminf(1.0f, c->r * 0.75f + 0.08f), fminf(1.0f, c->g * 0.75f + 0.08f), fminf(1.0f, c->b * 0.75f + 0.08f), 0.55f);
+    glBegin(GL_QUADS); P2(0.40f * W, 0.86f * H); P2(0.60f * W, 0.86f * H); P2(0.555f * W, hood * H); P2(0.445f * W, hood * H); glEnd();
+    /* dashboard */
+    glColor4f(0.045f, 0.05f, 0.065f, 1.0f);
+    glBegin(GL_POLYGON);
+    P2(0, H); P2(0, 0.87f * H); P2(0.22f * W, 0.805f * H); P2(0.5f * W, 0.785f * H); P2(0.78f * W, 0.805f * H); P2(W, 0.87f * H); P2(W, H);
+    glEnd();
+    glColor4f(0.30f, 0.33f, 0.40f, 1.0f);
+    glLineWidth(2.0f);
+    glBegin(GL_LINE_STRIP);
+    P2(0, 0.87f * H); P2(0.22f * W, 0.805f * H); P2(0.5f * W, 0.785f * H); P2(0.78f * W, 0.805f * H); P2(W, 0.87f * H);
+    glEnd();
+    /* A-pillars and roof header */
+    glColor4f(0.035f, 0.04f, 0.05f, 1.0f);
+    glBegin(GL_QUADS); P2(0, 0); P2(0.075f * W, 0); P2(0.022f * W, 0.83f * H); P2(0, 0.86f * H); glEnd();
+    glBegin(GL_QUADS); P2(W, 0); P2(W - 0.075f * W, 0); P2(W - 0.022f * W, 0.83f * H); P2(W, 0.86f * H); glEnd();
+    glBegin(GL_QUADS); P2(0, 0); P2(W, 0); P2(W, 0.035f * H); P2(0, 0.05f * H); glEnd();
+    /* rear-view mirror frame (the mirror image itself was rendered into this rectangle) */
+    mirrorRect(&mx, &mt, &mw, &mh);
+    glColor4f(0.03f, 0.03f, 0.04f, 1.0f);
+    hudBar(cx, 0, cx, mt, 10.0f);
+    quadTop(mx - 8, mt - 8, mx + mw + 8, mt);
+    quadTop(mx - 8, mt + mh, mx + mw + 8, mt + mh + 8);
+    quadTop(mx - 8, mt - 8, mx, mt + mh + 8);
+    quadTop(mx + mw, mt - 8, mx + mw + 8, mt + mh + 8);
+    glColor4f(1, 1, 1, 0.06f);
+    quadTop(mx, mt, mx + mw * 0.35f, mt + mh);
+
+    /* instrument cluster (seen through the wheel) */
+    w = fmaxf(0.30f * W, 330.0f);
+    hudPanel(cx - w / 2, ctop, w, 0.105f * H);
+    sprintf(buf, "%d", kmh);
+    glColor3f(0.3f, 1.0f, 0.9f);
+    hudText(cx - glutBitmapLength(GLUT_BITMAP_TIMES_ROMAN_24, (const unsigned char *)buf) / 2.0f, ctop + 0.048f * H, GLUT_BITMAP_TIMES_ROMAN_24, buf);
+    glColor3f(0.75f, 0.85f, 1.0f);
+    hudText(cx - 16, ctop + 0.070f * H, GLUT_BITMAP_HELVETICA_12, "km/h");
+    glColor3f(1, 1, 1);
+    sprintf(buf, "GEAR %s", c->v < -0.15f ? "R" : (c->v > 0.15f ? "D" : "N"));
+    hudText(cx - w / 2 + 16, ctop + 0.040f * H, GLUT_BITMAP_HELVETICA_12, buf);
+    if (playerTarget >= 0) {
+        slotName(playerTarget, nm);
+        sprintf(buf, "SLOT %s", nm);
+        glColor3f(0.3f, 1.0f, 0.4f);
+        hudText(cx + w / 2 - 16 - glutBitmapLength(GLUT_BITMAP_HELVETICA_12, (const unsigned char *)buf), ctop + 0.040f * H, GLUT_BITMAP_HELVETICA_12, buf);
+    }
+    glColor3f(0.2f, 0.24f, 0.32f);
+    quadTop(cx - w / 2 + 16, ctop + 0.083f * H, cx + w / 2 - 16, ctop + 0.092f * H);
+    glColor3f(0.3f, 1.0f, 0.5f);
+    quadTop(cx - w / 2 + 16, ctop + 0.083f * H, cx - w / 2 + 16 + (w - 32) * fminf(1.0f, fabsf(c->v) / VT[c->vt].vmax), ctop + 0.092f * H);
+
+    /* steering wheel - turns with the front wheels */
+    steeringWheel(cx, 0.99f * H, 0.205f * H, c->steer * 4.0f);
+
+    /* windscreen navigation display */
+    ny = mt + mh + 14.0f;
+    hudPanel(cx - nw / 2, ny, nw, 84);
+    if (playerTarget >= 0) {
+        glColor3f(0.3f, 1.0f, 0.5f);
+        if (navFinal) hudText(cx - nw / 2 + 32, ny + 56, GLUT_BITMAP_TIMES_ROMAN_24, "P");
+        else turnArrow(cx - nw / 2 + 48, ny + 46, 24.0f, navDir);
+        glColor3f(1, 1, 1);
+        hudText(cx - nw / 2 + 96, ny + 30, GLUT_BITMAP_HELVETICA_18, navText);
+        sprintf(buf, "%d m", (int)(navDist + 0.5f));
+        glColor3f(0.3f, 1.0f, 0.9f);
+        hudText(cx - nw / 2 + 96, ny + 58, GLUT_BITMAP_TIMES_ROMAN_24, buf);
+        glColor3f(0.8f, 0.88f, 1.0f);
+        hudText(cx - nw / 2 + 96, ny + 76, GLUT_BITMAP_HELVETICA_12, navSub);
+    } else {
+        glColor3f(1.0f, 0.8f, 0.3f);
+        hudText(cx - nw / 2 + 24, ny + 48, GLUT_BITMAP_HELVETICA_18, "No slot allotted - press T");
+    }
+
+    /* parking hint + progress bar just above the dashboard */
+    if (hint[0]) {
+        float hy = 0.70f * H, hw = (float)glutBitmapLength(GLUT_BITMAP_HELVETICA_18, (const unsigned char *)hint);
+        hudPanel(cx - hw / 2 - 16, hy, hw + 32, 34);
+        if (playerAligned) glColor3f(0.3f, 1.0f, 0.4f); else glColor3f(1.0f, 0.85f, 0.2f);
+        hudText(cx - hw / 2, hy + 23, GLUT_BITMAP_HELVETICA_18, hint);
+        if (c->parkTimer > 0) {
+            glColor3f(0.3f, 1.0f, 0.4f);
+            quadTop(cx - hw / 2 - 16, hy + 38, cx - hw / 2 - 16 + (hw + 32) * fminf(1.0f, c->parkTimer / 0.9f), hy + 46);
+        }
+    }
+
+    /* voice caption */
+    if (voiceOn && voiceShownT > 0.0f) {
+        void *f = GLUT_BITMAP_HELVETICA_18;
+        float vw = (float)glutBitmapLength(f, (const unsigned char *)voiceShown), vy = 0.625f * H;
+        if (vw > W - 90) { f = GLUT_BITMAP_HELVETICA_12; vw = (float)glutBitmapLength(f, (const unsigned char *)voiceShown); }
+        hudPanel(cx - vw / 2 - 14, vy, vw + 28, 32);
+        glColor3f(0.7f, 0.92f, 1.0f);
+        hudText(cx - vw / 2, vy + 22, f, voiceShown);
+    }
+
+    /* compact info card, top-left */
+    hudPanel(16, 16, 310, 104);
+    glColor3f(1, 1, 1);
+    hudText(30, 42, GLUT_BITMAP_HELVETICA_18, VT[c->vt].name);
+    glColor3f(0.3f, 1.0f, 0.5f);
+    if (playerTarget >= 0) {
+        slotName(playerTarget, nm);
+        sprintf(buf, "Allotted slot %s  (%s)", nm, typeName(slotTypeOf(playerTarget)));
+    } else sprintf(buf, "No slot allotted");
+    hudText(30, 64, GLUT_BITMAP_HELVETICA_12, buf);
+    glColor3f(0.85f, 0.9f, 1.0f);
+    hudText(30, 84, GLUT_BITMAP_HELVETICA_12, "C: change view  |  drag mouse: look around");
+    sprintf(buf, "G: voice %s%s  |  T: other slot  |  X: cancel", voiceOn ? "ON" : "OFF", (voiceOn && !voiceOk) ? " (captions)" : "");
+    hudText(30, 102, GLUT_BITMAP_HELVETICA_12, buf);
+}
+
 static void drawHUD(void) {
-    int s, i, nFree = 0, nRes = 0, nOcc = 0, nLeav = 0, evFree = 0, evTot = 0, accFree = 0, accTot = 0, moving = 0;
-    char buf[120], nm[8];
+    int s, i, nFree = 0, nRes = 0, nOcc = 0, nLeav = 0, evFree = 0, evTot = 0, accFree = 0, accTot = 0, moving = 0, cockpit = (playerIdx >= 0 && camMode == 3);
+    char buf[160], nm[8];
     float x, y;
     for (s = 0; s < NSLOT; s++) {
         int t = slotTypeOf(s);
@@ -1601,11 +2154,13 @@ static void drawHUD(void) {
         glBegin(GL_QUADS); glVertex2f(0, 0); glVertex2f(winW, 0); glVertex2f(winW, winH); glVertex2f(0, winH); glEnd();
     }
 
-    hudPanel(16, 16, 330, 322);
+    if (cockpit) drawCockpit();
+    else {
+    hudPanel(16, 16, 330, 396);
     glColor3f(1, 1, 1);
     hudText(32, 46, GLUT_BITMAP_TIMES_ROMAN_24, "NaviPark");
     glColor3f(0.75f, 0.85f, 1.0f);
-    hudText(32, 66, GLUT_BITMAP_HELVETICA_12, "3D Smart Parking System (C / OpenGL)");
+    hudText(32, 66, GLUT_BITMAP_HELVETICA_12, "3D Smart Parking System v3 (C / OpenGL)");
     y = 96;
     sprintf(buf, "%d", NSLOT); hudRow(32, y, "Total Slots", buf); y += 24;
     sprintf(buf, "%d", nFree); hudRow(32, y, "Available", buf); y += 24;
@@ -1613,7 +2168,13 @@ static void drawHUD(void) {
     sprintf(buf, "%d  (%d moving)", nRes + nLeav, moving); hudRow(32, y, "Reserved / Busy", buf); y += 24;
     sprintf(buf, "%d / %d free", evFree, evTot); hudRow(32, y, "EV Slots", buf); y += 24;
     sprintf(buf, "%d / %d free", accFree, accTot); hudRow(32, y, "Accessible", buf); y += 24;
-    sprintf(buf, "%d %%", (nOcc * 100) / NSLOT); hudRow(32, y, "Occupancy", buf); y += 30;
+    sprintf(buf, "%d %%", (nOcc * 100) / NSLOT); hudRow(32, y, "Occupancy", buf); y += 24;
+    hudRow(32, y, "Next vehicle", VT[nextVT].name); y += 24;
+    hudRow(32, y, "Colour", nextColor < 0 ? "Random" : COLOR_NAMES[nextColor]);
+    if (nextColor >= 0) hudSwatch(32 + 190 + 80, y - 14, CAR_COLORS[nextColor][0], CAR_COLORS[nextColor][1], CAR_COLORS[nextColor][2]);
+    y += 24;
+    sprintf(buf, "%s%s", voiceOn ? "ON" : "OFF", (voiceOn && !voiceOk) ? " (captions)" : "");
+    hudRow(32, y, "Voice guide (G)", buf); y += 30;
     if (playerIdx >= 0 && playerTarget >= 0) {
         slotName(playerTarget, nm);
         sprintf(buf, "Target: %s  [%s]", nm, typeName(slotTypeOf(playerTarget)));
@@ -1638,32 +2199,44 @@ static void drawHUD(void) {
     legendRow(x, y, 0.2f, 1.0f, 1.0f, "Selected Slot"); y += 28;
     legendRow(x, y, 0.2f, 1.0f, 0.3f, "Navigation Path");
 
-    hudPanel(16, winH - 16 - 258, 410, 258);
-    y = winH - 16 - 258 + 26;
-    glColor3f(1, 1, 1); hudText(30, y, GLUT_BITMAP_HELVETICA_18, "Controls"); y += 22;
-    glColor3f(1.0f, 0.9f, 0.4f); hudText(30, y, GLUT_BITMAP_HELVETICA_12, "NO CAR:  LEFT/RIGHT select   UP new car   DOWN remove   A auto-valet"); y += 17;
-    glColor3f(0.85f, 0.9f, 1.0f);
-    hudText(30, y, GLUT_BITMAP_HELVETICA_12, "PGUP/PGDN : jump row"); y += 20;
-    glColor3f(1.0f, 0.9f, 0.4f); hudText(30, y, GLUT_BITMAP_HELVETICA_12, "DRIVING:"); y += 17;
-    glColor3f(0.85f, 0.9f, 1.0f);
-    hudText(30, y, GLUT_BITMAP_HELVETICA_12, "UP gas | DOWN brake/reverse | LEFT/RIGHT steer"); y += 17;
-    hudText(30, y, GLUT_BITMAP_HELVETICA_12, "SPACE handbrake | H horn | T change target slot"); y += 17;
-    hudText(30, y, GLUT_BITMAP_HELVETICA_12, "C camera (overview / follow / chase) | X cancel car"); y += 20;
-    glColor3f(1.0f, 0.9f, 0.4f); hudText(30, y, GLUT_BITMAP_HELVETICA_12, "ALWAYS:"); y += 17;
-    glColor3f(0.85f, 0.9f, 1.0f);
-    hudText(30, y, GLUT_BITMAP_HELVETICA_12, "Mouse drag/wheel orbit & zoom | R reset camera"); y += 17;
-    hudText(30, y, GLUT_BITMAP_HELVETICA_12, "E emergency | M sound on/off | P screenshot | ESC exit");
-    y += 20;
-    sprintf(buf, "Sound: %s", audioMuted() ? "OFF" : "ON");
-    glColor3f(0.6f, 1.0f, 0.7f);
-    hudText(30, y, GLUT_BITMAP_HELVETICA_12, buf);
+    {
+        void *F = GLUT_BITMAP_HELVETICA_12;
+        float py = winH - 16 - 318;
+        hudPanel(16, py, 430, 318);
+        y = py + 26;
+        glColor3f(1, 1, 1); hudText(30, y, GLUT_BITMAP_HELVETICA_18, "Controls"); y += 22;
+        glColor3f(1.0f, 0.9f, 0.4f); hudText(30, y, F, "NO CAR:"); y += 16;
+        glColor3f(0.85f, 0.9f, 1.0f);
+        hudText(30, y, F, "LEFT/RIGHT select slot | PGUP/PGDN row | DOWN remove car"); y += 15;
+        hudText(30, y, F, "UP create car + driver view | A auto-valet"); y += 20;
+        glColor3f(1.0f, 0.9f, 0.4f); hudText(30, y, F, "CREATE CARS:"); y += 16;
+        glColor3f(0.85f, 0.9f, 1.0f);
+        hudText(30, y, F, "V next type | K colour | 1-6 pick type directly"); y += 15;
+        hudText(30, y, F, "1 Hatch  2 Sedan  3 SUV  4 Electric  5 Accessible  6 Van"); y += 20;
+        glColor3f(1.0f, 0.9f, 0.4f); hudText(30, y, F, "DRIVING:"); y += 16;
+        glColor3f(0.85f, 0.9f, 1.0f);
+        hudText(30, y, F, "UP gas | DOWN brake/reverse | LEFT/RIGHT steer"); y += 15;
+        hudText(30, y, F, "SPACE handbrake | H horn | T other slot | X cancel car"); y += 20;
+        glColor3f(1.0f, 0.9f, 0.4f); hudText(30, y, F, "VIEW:"); y += 16;
+        glColor3f(0.85f, 0.9f, 1.0f);
+        hudText(30, y, F, "C camera: overview / follow / chase / DRIVER SEAT"); y += 15;
+        hudText(30, y, F, "mouse drag: orbit or look around | wheel zoom | R reset"); y += 20;
+        glColor3f(1.0f, 0.9f, 0.4f); hudText(30, y, F, "ALWAYS:"); y += 16;
+        glColor3f(0.85f, 0.9f, 1.0f);
+        hudText(30, y, F, "G voice | E emergency | M sound | P screenshot | ESC exit");
+        y += 18;
+        sprintf(buf, "Sound: %s", audioMuted() ? "OFF" : "ON");
+        glColor3f(0.6f, 1.0f, 0.7f);
+        hudText(30, y, F, buf);
+    }
 
     if (playerIdx >= 0) {
         const Car *c = &cars[playerIdx];
         float px = winW - 16 - 300, py = winH - 16 - 150;
         hudPanel(px, py, 300, 150);
         glColor3f(1, 1, 1);
-        hudText(px + 16, py + 28, GLUT_BITMAP_HELVETICA_18, "YOUR CAR");
+        sprintf(buf, "YOUR CAR - %s", VT[c->vt].name);
+        hudText(px + 16, py + 28, GLUT_BITMAP_HELVETICA_18, buf);
         sprintf(buf, "%d km/h", (int)(fabsf(c->v) * 8.0f));
         glColor3f(0.3f, 1.0f, 0.9f);
         hudText(px + 16, py + 62, GLUT_BITMAP_TIMES_ROMAN_24, buf);
@@ -1677,8 +2250,8 @@ static void drawHUD(void) {
         glEnd();
         glColor3f(0.3f, 1.0f, 0.5f);
         glBegin(GL_QUADS);
-        glVertex2f(px + 16, winH - py - 78); glVertex2f(px + 16 + 268 * fminf(1.0f, fabsf(c->v) / 9.5f), winH - py - 78);
-        glVertex2f(px + 16 + 268 * fminf(1.0f, fabsf(c->v) / 9.5f), winH - py - 88); glVertex2f(px + 16, winH - py - 88);
+        glVertex2f(px + 16, winH - py - 78); glVertex2f(px + 16 + 268 * fminf(1.0f, fabsf(c->v) / VT[c->vt].vmax), winH - py - 78);
+        glVertex2f(px + 16 + 268 * fminf(1.0f, fabsf(c->v) / VT[c->vt].vmax), winH - py - 88); glVertex2f(px + 16, winH - py - 88);
         glEnd();
         if (hint[0]) glColor3f(playerAligned ? 0.3f : 1.0f, playerAligned ? 1.0f : 0.85f, playerAligned ? 0.4f : 0.2f);
         else glColor3f(0.8f, 0.85f, 0.95f);
@@ -1692,13 +2265,23 @@ static void drawHUD(void) {
         }
     }
 
+    if (!cockpit && voiceOn && voiceShownT > 0.0f) {          /* voice caption (orbit views) */
+        void *f = GLUT_BITMAP_HELVETICA_18;
+        float vw = (float)glutBitmapLength(f, (const unsigned char *)voiceShown);
+        if (vw > winW - 900) { f = GLUT_BITMAP_HELVETICA_12; vw = (float)glutBitmapLength(f, (const unsigned char *)voiceShown); }
+        hudPanel((winW - vw) / 2 - 14, winH - 16 - 92, vw + 28, 32);
+        glColor3f(0.7f, 0.92f, 1.0f);
+        hudText((winW - vw) / 2, winH - 16 - 70, f, voiceShown);
+    }
+    }
     if (msgTimer > 0.0f) {
         float w = (float)glutBitmapLength(GLUT_BITMAP_HELVETICA_18, (const unsigned char *)msg);
         float mx = (winW - w) / 2;
-        if (mx < 440) mx = 440;
-        hudPanel(mx - 16, winH - 16 - 40, w + 32, 40);
+        float my = cockpit ? cockpitNavBottom() + 10.0f : winH - 16 - 40;
+        if (mx < 440 && !cockpit) mx = 440;
+        hudPanel(mx - 16, my, w + 32, 40);
         glColor3f(1.0f, 0.95f, 0.6f);
-        hudText(mx, winH - 16 - 14, GLUT_BITMAP_HELVETICA_18, msg);
+        hudText(mx, my + 26, GLUT_BITMAP_HELVETICA_18, msg);
     }
     if (emergency && sinf(animTime * 8.0f) > -0.3f) {
         const char *t = "EMERGENCY EVACUATION ACTIVE";
@@ -1715,29 +2298,101 @@ static void drawHUD(void) {
 }
 
 /* =============================== CALLBACKS ================================ */
-static void display(void) {
-    int i, k;
-    float yaw = RAD(camYaw), pit = RAD(camPitch);
+static void placeLights(void) {
+    int k;
     GLfloat moon[] = {-0.3f, 1.0f, 0.5f, 0.0f};
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-    gluLookAt(camTX + camRCur * cosf(pit) * sinf(yaw), camRCur * sinf(pit), camTZ + camRCur * cosf(pit) * cosf(yaw),
-              camTX, 0, camTZ, 0, 1, 0);
     glLightfv(GL_LIGHT0, GL_POSITION, moon);
     for (k = 0; k < 7; k++) {
         GLfloat pos[4];
         pos[0] = LAMP[LIT[k]][2]; pos[1] = 5.4f; pos[2] = LAMP[LIT[k]][3]; pos[3] = 1.0f;
         glLightfv(GL_LIGHT1 + k, GL_POSITION, pos);
     }
+}
+
+static void renderScene(void) {
+    int i;
     drawEnvironment();
     drawSlotPaint();
     drawSlotStatus();
     drawShadows();
-    for (i = 0; i < MAXCARS; i++) if (cars[i].active) drawCar(&cars[i]);
+    for (i = 0; i < MAXCARS; i++) if (cars[i].active && i != hideCar) drawCar(&cars[i]);
     drawGuidance();
     drawSelector();
     drawEffects();
+}
+
+static void setProjection(float fov, float aspect, float zn) {
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(fov, aspect, zn, 300.0);
+    glMatrixMode(GL_MODELVIEW);
+}
+
+/* Eye position and look direction for the driver (rear = 0) or the rear-view mirror (rear = 1).
+   Seat is on the right (right-hand drive); the head can be turned with the mouse. */
+static void cockpitPose(const Car *c, int rear, float *eye, float *dir, float *yawOut) {
+    const VType *vt = &VT[c->vt];
+    float s = sinf(RAD(c->h)), co = cosf(RAD(c->h));
+    float lx = rear ? 0.0f : -0.38f * vt->sw, lz = rear ? -0.9f * vt->sl : 0.18f * vt->sl;
+    float yaw, pit;
+    eye[0] = c->x + lx * co + lz * s;
+    eye[1] = rear ? 0.55f + 0.55f * vt->sh : 0.45f + 0.62f * vt->sh;
+    eye[2] = c->z - lx * s + lz * co;
+    if (rear) { yaw = c->h + 180.0f; pit = -1.5f; }
+    else { yaw = c->h + headYaw + c->steer * 0.12f; pit = headPitch - 2.0f; }
+    dir[0] = sinf(RAD(yaw)) * cosf(RAD(pit));
+    dir[1] = sinf(RAD(pit));
+    dir[2] = cosf(RAD(yaw)) * cosf(RAD(pit));
+    *yawOut = yaw;
+}
+
+/* second render pass: the rear-view mirror (a mirrored look backwards) */
+static void drawMirrorView(void) {
+    float mx, mt, mw, mh, eye[3], dir[3], yaw, gy;
+    mirrorRect(&mx, &mt, &mw, &mh);
+    gy = winH - mt - mh;
+    cockpitPose(&cars[playerIdx], 1, eye, dir, &yaw);
+    glEnable(GL_SCISSOR_TEST);
+    glViewport((int)mx, (int)gy, (int)mw, (int)mh);
+    glScissor((int)mx, (int)gy, (int)mw, (int)mh);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glScalef(-1.0f, 1.0f, 1.0f);                      /* mirror image */
+    gluPerspective(40.0, mw / mh, 0.3, 300.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    gluLookAt(eye[0], eye[1], eye[2], eye[0] + dir[0], eye[1] + dir[1], eye[2] + dir[2], 0, 1, 0);
+    bbYaw = yaw + 180.0f;
+    placeLights();
+    renderScene();
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, (int)winW, (int)winH);
+}
+
+static void display(void) {
+    int cockpit = (playerIdx >= 0 && camMode == 3);
+    float aspect = winW / winH;
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    hideCar = cockpit ? playerIdx : -1;
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    if (cockpit) {
+        float eye[3], dir[3], yaw;
+        cockpitPose(&cars[playerIdx], 0, eye, dir, &yaw);
+        setProjection(72.0f, aspect, 0.25f);
+        gluLookAt(eye[0], eye[1], eye[2], eye[0] + dir[0], eye[1] + dir[1], eye[2] + dir[2], 0, 1, 0);
+        bbYaw = yaw + 180.0f;
+    } else {
+        float yaw = RAD(camYaw), pit = RAD(camPitch);
+        setProjection(45.0f, aspect, 1.0f);
+        gluLookAt(camTX + camRCur * cosf(pit) * sinf(yaw), camRCur * sinf(pit), camTZ + camRCur * cosf(pit) * cosf(yaw),
+                  camTX, 0, camTZ, 0, 1, 0);
+        bbYaw = camYaw;
+    }
+    placeLights();
+    renderScene();
+    if (cockpit) drawMirrorView();
     drawHUD();
     glutSwapBuffers();
 }
@@ -1809,20 +2464,53 @@ static void keyboard(unsigned char key, int x, int y) {
     (void)x; (void)y;
     if (key == 27) exit(0);
     else if (key == ' ') keyBrake = 1;
-    else if (key == 'r' || key == 'R') { camYaw = -12; camPitch = 48; camRMode[0] = 56; camRMode[1] = 26; camRMode[2] = 18; }
+    else if (key == 'r' || key == 'R') { camYaw = -12; camPitch = 48; camRMode[0] = 56; camRMode[1] = 26; camRMode[2] = 18; headYaw = headPitch = 0; }
     else if (key == 'e' || key == 'E') toggleEmergency();
     else if (key == 'p' || key == 'P') saveScreenshot();
     else if (key == 'm' || key == 'M') { audioToggleMute(); setMsg("Sound %s", audioMuted() ? "OFF" : "ON"); }
     else if (key == 'a' || key == 'A') valetPark();
     else if (key == 'h' || key == 'H') { sfx(SFX_HORN); if (playerIdx >= 0) addRing(cars[playerIdx].x, cars[playerIdx].z, 1.0f, 1.0f, 0.6f); }
-    else if (key == 'c' || key == 'C') { if (playerIdx >= 0) { camMode = (camMode + 1) % 3; sfx(SFX_BLIP); } }
+    else if (key == 'c' || key == 'C') {
+        static const char *CN[4] = {"Overview", "Follow", "Chase", "Driver's seat"};
+        if (playerIdx >= 0) { camMode = (camMode + 1) % 4; headYaw = headPitch = 0; sfx(SFX_BLIP); setMsg("Camera: %s", CN[camMode]); }
+    }
+    else if (key == 'v' || key == 'V') {
+        nextVT = (nextVT + 1) % VT_COUNT; sfx(SFX_BLIP);
+        setMsg("Next car: %s  (allotted a %s bay)", VT[nextVT].name, typeName(VT[nextVT].zone));
+    }
+    else if (key >= '1' && key <= '6') {
+        nextVT = key - '1'; sfx(SFX_BLIP);
+        setMsg("Next car: %s  (allotted a %s bay)", VT[nextVT].name, typeName(VT[nextVT].zone));
+    }
+    else if (key == 'k' || key == 'K') {
+        nextColor = (nextColor + 2) % 9 - 1; sfx(SFX_BLIP);
+        setMsg("Next car colour: %s", nextColor < 0 ? "Random" : COLOR_NAMES[nextColor]);
+    }
+    else if (key == 'g' || key == 'G') {
+        if (voiceOn) { voiceOut("", 1); voiceOn = 0; voicePending[0] = 0; voiceShownT = 0; setMsg("Voice guidance OFF"); }
+        else { voiceOn = 1; setMsg("Voice guidance ON%s", voiceOk ? "" : " (no speech engine found - captions only)"); voiceSay("Voice guidance on.", 1); }
+    }
     else if (key == 'x' || key == 'X') { if (playerIdx >= 0) removePlayerCar("Your car was removed."); }
     else if (key == 't' || key == 'T') {
-        if (playerIdx >= 0) {
-            int k, t = playerTarget;
-            for (k = 1; k <= NSLOT; k++) {
-                int c = (t + k + NSLOT) % NSLOT;
-                if (slotState[c] == SLOT_FREE) { playerTarget = c; playerRoute = 0; break; }
+        if (playerIdx >= 0 && cars[playerIdx].state == CAR_DRIVING) {
+            int k, old = playerTarget;
+            for (k = 1; k < NSLOT; k++) {
+                int s = (old + k + NSLOT) % NSLOT;
+                if (slotState[s] == SLOT_FREE && slotAllowed(cars[playerIdx].vt, s)) {
+                    char sp[12], line[160];
+                    reserveFor(s, playerIdx);
+                    if (old >= 0 && slotState[old] == SLOT_RESERVED && slotCar[old] == playerIdx) { slotState[old] = SLOT_FREE; slotCar[old] = -1; }
+                    playerTarget = s;
+                    playerRoute = routeIndexFor(&cars[playerIdx], s);
+                    resetNav();
+                    navIdx = playerRoute;
+                    slotSay(s, sp);
+                    sprintf(line, "New slot allotted. Slot %s, in %s.", sp, zoneSay(slotTypeOf(s)));
+                    voiceSay(line, 1);
+                    slotName(s, sp);
+                    setMsg("New slot allotted: %s (%s)", sp, typeName(slotTypeOf(s)));
+                    break;
+                }
             }
             sfx(SFX_BLIP);
         }
@@ -1840,15 +2528,20 @@ static void mouse(int button, int state, int x, int y) {
 
 static void motion(int x, int y) {
     if (!dragging) return;
-    camYaw -= (x - lastMX) * 0.4f;
-    camPitch += (y - lastMY) * 0.4f;
-    camPitch = clampf(camPitch, 8.0f, 89.0f);
+    if (playerIdx >= 0 && camMode == 3) {                      /* turn your head in the driver's seat */
+        headYaw = clampf(headYaw - (x - lastMX) * 0.3f, -130.0f, 130.0f);
+        headPitch = clampf(headPitch - (y - lastMY) * 0.2f, -30.0f, 35.0f);
+    } else {
+        camYaw -= (x - lastMX) * 0.4f;
+        camPitch += (y - lastMY) * 0.4f;
+        camPitch = clampf(camPitch, 8.0f, 89.0f);
+    }
     lastMX = x; lastMY = y;
 }
 
 static void wheel(int wheelNo, int dir, int x, int y) {
     (void)wheelNo; (void)x; (void)y;
-    camRMode[camMode] = clampf(camRMode[camMode] - dir * 2.5f, 10.0f, 130.0f);
+    if (camMode < 3) camRMode[camMode] = clampf(camRMode[camMode] - dir * 2.5f, 10.0f, 130.0f);
 }
 
 static void tick(int v) {
@@ -1909,9 +2602,10 @@ int main(int argc, char **argv) {
     glutInit(&argc, argv);
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH);
     glutInitWindowSize(1280, 800);
-    glutCreateWindow("NaviPark - 3D Smart Parking System (OpenGL)");
+    glutCreateWindow("NaviPark v3 - 3D Smart Parking System (OpenGL)");
     initApp();
     audioInit();
+    voiceInit();
     glutIgnoreKeyRepeat(1);
     glutDisplayFunc(display);
     glutReshapeFunc(reshape);
