@@ -1,0 +1,11 @@
+# Binaries & Executables
+*.exe
+*.o
+*.obj
+
+# Screenshots & Output
+*.ppm
+*.png
+
+# Logs
+*.log

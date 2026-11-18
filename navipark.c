@@ -144,6 +144,13 @@ static float voiceSample(const Voice *v) {
     return s;
 }
 
+/* ============================================================================
+ *  fillBuffer
+ *  Procedural Software Audio Synthesizer:
+ *  Fills the audio stream buffer mathematically at runtime without sound files.
+ *  Generates engine harmonics (pitch/rumble scaled to speed), pulsed reverse
+ *  beeps, emergency sirens, and mixes up to 10 simultaneous one-shot SFX voices.
+ * ============================================================================ */
 static void fillBuffer(short *out) {
     static float ph = 0, lvl = 0, spd = 0, beepT = 0, sirT = 0, sph = 0, sirLvl = 0, rumble = 0;
     int i, k;
@@ -237,6 +244,12 @@ static void audioInit(void) {
     atexit(audioShutdown);
 }
 
+/* ============================================================================
+ *  sfx
+ *  One-Shot Sound Effect Dispatcher:
+ *  Finds an available voice slot in the synthesizer pool (or steals the oldest)
+ *  and triggers mathematical procedural sound playback (horns, chimes, gate motors).
+ * ============================================================================ */
 static void sfx(int id) {
     int k, slot = 0, oldest = -1;
     if (!aOk || id < 0 || id >= SFX_COUNT) return;
@@ -258,6 +271,12 @@ static void audioToggleMute(void) { aMuted = !aMuted; }
 static int audioMuted(void) { return aMuted; }
 
 #else /* non-Windows: silent stubs so the program still builds */
+/* ============================================================================
+ *  sfx
+ *  One-Shot Sound Effect Dispatcher:
+ *  Finds an available voice slot in the synthesizer pool (or steals the oldest)
+ *  and triggers mathematical procedural sound playback (horns, chimes, gate motors).
+ * ============================================================================ */
 static void sfx(int id) { (void)id; }
 static void audioSet(float a, float b, int c, int d) { (void)a; (void)b; (void)c; (void)d; }
 static void audioToggleMute(void) {}
@@ -488,7 +507,13 @@ static void speakNow(const char *t, int urgent) {
     voiceBusy = 0.4f + 0.075f * (float)strlen(t);
     if (voiceOk) voiceOut(t, urgent);
 }
-/* urgent phrases interrupt; normal phrases wait their turn (newest wins) */
+/* ============================================================================
+ *  voiceSay
+ *  Spoken Voice Guidance & Caption Queue Manager:
+ *  Dispatches voice instructions via text-to-speech engine. Urgent phrases
+ *  (wrong way, crash alerts, immediate turn commands) immediately preempt
+ *  playback; informational guidance waits for speech cooldown.
+ * ============================================================================ */
 static void voiceSay(const char *t, int urgent) {
     if (!voiceOn) return;
     if (urgent || voiceBusy <= 0.0f) { speakNow(t, urgent); voicePending[0] = 0; }
@@ -536,6 +561,13 @@ static void updateParticles(float dt) {
 }
 
 /* ============================== ROUTE PLANNING ============================ */
+/* ============================================================================
+ *  buildInbound
+ *  Route Waypoint Generator:
+ *  Computes the sequence of navigation waypoints from the facility entrance gate,
+ *  traversing the appropriate driving lanes and cross-aisles, directly into the
+ *  target parking bay. Returns total waypoint count.
+ * ============================================================================ */
 static int buildInbound(int s, Pt *p) {
     int n = 0, r = s / COLS;
     float sx = slotX(s), sz = slotZ(s);
@@ -585,13 +617,17 @@ static int busyNeighbours(int s) {
     return n;
 }
 
-/* Choose the slot for a vehicle type.
-   1. look in the vehicle's own zone (EV -> charging bays, accessible -> accessible
-      bays, everything else -> standard bays);
-   2. EV / accessible vehicles fall back to a standard bay if their zone is full;
-   3. inside a zone the cheapest wins: driving distance from the gate, plus a
-      penalty for each occupied neighbour if the vehicle is large (SUV / van).
-   *fellBack is set to 1 when the preferred zone was full.                   */
+/* ============================================================================
+ *  allocateSlot
+ *  Dynamic Slot Allocation Engine:
+ *  Dynamically allots the optimal parking slot tailored to vehicle classification:
+ *    - Electric Vehicles (EV) -> Dedicated EV Charging Bays (Row C)
+ *    - Accessible Vehicles    -> Dedicated Wheelchair Accessible Bays (Row C)
+ *    - Standard/SUV/Hatchback -> Standard parking bays (Rows A & B)
+ *  Minimizes total route distance and applies neighbor clearance penalties for
+ *  large vehicles (SUVs, Vans) to ensure generous door-opening space.
+ *  Handles automatic fallback to standard bays if specialized bays are full.
+ * ============================================================================ */
 static int allocateSlot(int vt, int *fellBack) {
     int pass, s, best = -1;
     if (fellBack) *fellBack = 0;
@@ -635,6 +671,12 @@ static void carCorners(float x, float z, float h, float hw, float hl, float out[
     }
 }
 
+/* ============================================================================
+ *  obbOverlap
+ *  2D Oriented Bounding Box (OBB) Intersection Test:
+ *  Utilizes the Separating Axis Theorem (SAT) across the 4 edge normals of two
+ *  oriented boxes to evaluate 2D geometrical collision between vehicles.
+ * ============================================================================ */
 static int obbOverlap(float ax, float az, float ah, float ahw, float ahl, float bx, float bz, float bh, float bhw, float bhl) {
     float ca[8][2], cb[8][2], axes[4][2];
     int i, k;
@@ -666,7 +708,13 @@ static int inDriveable(float x, float z) {
     return 0;
 }
 
-/* does a car placed at (x,z,h) hit a wall or another car? contact point returned */
+/* ============================================================================
+ *  collidesAt
+ *  Collision & Boundary Validator:
+ *  Verifies whether placing a vehicle at position (x, z) with heading h would
+ *  penetrate drivable facility bounds or strike other vehicles. Returns 1 on hit
+ *  and populates contact point (cx, cz) for impact particle effects and audio.
+ * ============================================================================ */
 static int collidesAt(int self, float x, float z, float h, float *cx, float *cz) {
     float pts[8][2];
     int i;
@@ -748,6 +796,14 @@ static void resetNav(void) {
     navText[0] = 0; navSub[0] = 0; navFinal = 0; navDir = 0; navIdx = 0;
 }
 
+/* ============================================================================
+ *  spawnPlayer
+ *  Player Vehicle Instantiation & Drive Initialization:
+ *  Spawns a new car of the selected class at the facility entrance, queries
+ *  dynamic slot allocation, marks the allotted bay as RESERVED, initializes
+ *  turn-by-turn navigation, switches camera into the First-Person Driver Cockpit,
+ *  and speaks the initial vocal welcome & slot guidance.
+ * ============================================================================ */
 static void spawnPlayer(void) {
     int ci, t, fb = 0;
     char nm[8], sp[12], line[200];
@@ -784,6 +840,13 @@ static void spawnPlayer(void) {
     voiceSay(line, 1);
 }
 
+/* ============================================================================
+ *  valetPark
+ *  Automated Self-Parking (Valet) Dispatcher:
+ *  Spawns an autonomous vehicle at the gate, dynamically assigns an appropriate
+ *  parking bay, builds waypoint route, and transitions vehicle state to CAR_ARRIVING
+ *  to let the AI drive and park itself into the allotted bay.
+ * ============================================================================ */
 static void valetPark(void) {
     char nm[8];
     int target, ci, fb = 0;
@@ -919,7 +982,14 @@ static void updateCar(int i, float dt) {
     }
 }
 
-/* -------------------------- the car YOU drive ----------------------------- */
+/* ============================================================================
+ *  finishParking
+ *  Parking Settlement & Scoring Engine:
+ *  Locks vehicle into the completed parked state, computes precision score
+ *  (40-100 pts) based on linear center offset and heading angle alignment error,
+ *  triggers celebratory particle burst and chime, announces vocal confirmation,
+ *  and returns camera to overview mode.
+ * ============================================================================ */
 static void finishParking(Car *c, int s) {
     char nm[8];
     float he = fminf(fabsf(angDiff(c->h, slotHeading(s))), fabsf(angDiff(c->h, slotHeading(s) + 180.0f)));
@@ -952,9 +1022,14 @@ static void finishParking(Car *c, int s) {
     burst(c->x, c->z, 40, 1.0f, 0.9f, 0.3f, 5.5f);
 }
 
-/* ---------------------- turn-by-turn navigation + voice ------------------- */
-/* Looks at the route to the allotted slot, works out the next manoeuvre and
-   speaks it when the car comes within range.  Also feeds the on-screen display. */
+/* ============================================================================
+ *  navUpdate
+ *  Turn-by-Turn GPS Navigation & Voice Engine:
+ *  Analyzes route geometry relative to player vehicle position. Advances
+ *  active waypoint segment, calculates remaining distance, triggers turn
+ *  direction icons (left/right/straight/park), detects wrong-way driving,
+ *  and speaks anticipatory and immediate vocal driving instructions.
+ * ============================================================================ */
 static void navUpdate(Car *c, float dt) {
     Pt p[MAXWP];
     int n, i;
@@ -1032,6 +1107,14 @@ static void navUpdate(Car *c, float dt) {
     }
 }
 
+/* ============================================================================
+ *  updatePlayer
+ *  Player Vehicle Physics & Control Simulation:
+ *  Processes user inputs (acceleration, braking, handbrake, progressive steering).
+ *  Computes kinematic bicycle model motion, executes collision detection and
+ *  elastic collision rebound, manages tire/exhaust particles, and performs
+ *  continuous parking boundary alignment checks.
+ * ============================================================================ */
 static void updatePlayer(float dt) {
     Car *c;
     float a = 0, tgt, rate, nh, nx, nz, cx, cz;
@@ -1183,6 +1266,13 @@ static void updateCamera(float dt) {
     if (camYaw < -180.0f) camYaw += 360.0f;
 }
 
+/* ============================================================================
+ *  simStep
+ *  Master Simulation Update Loop:
+ *  Advances world delta-time, voice guidance timers, AI vehicle trajectories,
+ *  automated gate barrier servo angles, particle physics, camera smoothing,
+ *  and real-time sound engine parameters (engine RPM, reverse beepers, sirens).
+ * ============================================================================ */
 static void simStep(float dt) {
     int i, g, anyMoving = 0, anyRev = 0;
     float engLevel = 0, engSpeed = 0;
@@ -1610,6 +1700,14 @@ static const float CABIN[VT_COUNT][6] = {
     {-1.35f, 0.80f, -1.25f, 0.50f, 1.45f, 0.72f},   /* accessible: tall roof              */
     {-1.75f, 1.00f, -1.70f, 0.85f, 1.50f, 0.80f}};  /* van: cab-forward box               */
 
+/* ============================================================================
+ *  drawCar
+ *  Procedural 3D Vehicle Renderer:
+ *  Renders customized 3D meshes for each of the 6 vehicle classes (hatchback,
+ *  sedan, SUV, EV, accessible vehicle, van). Renders distinct cabin proportions,
+ *  roof racks, EV light signatures/ports, accessibility badges, steering-linked
+ *  front wheels, and dynamic brake/reverse lights.
+ * ============================================================================ */
 static void drawCar(const Car *c) {
     const VType *vt = &VT[c->vt];
     const float *cb = CABIN[c->vt];
@@ -2008,6 +2106,18 @@ static float cockpitNavBottom(void) {
     return mt + mh + 14.0f + 84.0f;
 }
 
+/* ============================================================================
+ *  drawCockpit
+ *  First-Person Driver's Seat Interior & Cockpit Renderer:
+ *  Draws the complete inside-the-car perspective:
+ *    - Vehicle hood painted in vehicle's active body color
+ *    - Molded dashboard and front A-pillar windscreen framing
+ *    - Rear-view mirror frame housing the real-time rear render pass
+ *    - Working instrument cluster (digital speed, gear, speedometer needle)
+ *    - Realistic steering wheel rotating synchronously with user steering input
+ *    - Head-Up in-windscreen navigation display with dynamic turn arrows
+ *    - Parking radar alignment feedback and voice guidance caption banner
+ * ============================================================================ */
 static void drawCockpit(void) {
     const Car *c = &cars[playerIdx];
     static const float HOOD[VT_COUNT] = {0.735f, 0.715f, 0.705f, 0.74f, 0.72f, 0.775f};
@@ -2346,7 +2456,13 @@ static void cockpitPose(const Car *c, int rear, float *eye, float *dir, float *y
     *yawOut = yaw;
 }
 
-/* second render pass: the rear-view mirror (a mirrored look backwards) */
+/* ============================================================================
+ *  drawMirrorView
+ *  Rear-View Mirror Secondary Render Pass:
+ *  Configures a clipped viewport and projection matrix simulating looking
+ *  backwards out the rear window. Renders the 3D parking scene with horizontal
+ *  reflection and paints it into the on-screen rear-view mirror frame.
+ * ============================================================================ */
 static void drawMirrorView(void) {
     float mx, mt, mw, mh, eye[3], dir[3], yaw, gy;
     mirrorRect(&mx, &mt, &mw, &mh);
@@ -2370,6 +2486,14 @@ static void drawMirrorView(void) {
     glViewport(0, 0, (int)winW, (int)winH);
 }
 
+/* ============================================================================
+ *  display
+ *  Primary OpenGL Render Pipeline Callback:
+ *  Coordinates view frustum setup (first-person driver perspective or orbital
+ *  manager overview), lighting orientation, 3D environment rendering, vehicle
+ *  meshes, shadow projections, navigation paths, secondary rear-view mirror pass,
+ *  and 2D HUD / cockpit dashboard overlays.
+ * ============================================================================ */
 static void display(void) {
     int cockpit = (playerIdx >= 0 && camMode == 3);
     float aspect = winW / winH;
