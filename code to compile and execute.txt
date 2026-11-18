@@ -1,0 +1,6 @@
+C:\msys64\ucrt64\bin\gcc.exe navipark.c -o navipark.exe -lfreeglut -lopengl32 -lglu32 -lwinmm -lm && navipark.exe
+
+
+
+
+.\navipark.exe
